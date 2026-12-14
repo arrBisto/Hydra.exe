@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -47,6 +48,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -95,12 +97,19 @@ fun ChatVoiceScreen(
     chatError: String?,
     taskStage: String?,
     isSpeaking: Boolean,
+    isListening: Boolean,
+    partialTranscript: String,
+    soundLevel: Float,
+    voiceError: String?,
     openTalkEnabled: Boolean,
     voiceProfile: String,
     isLiveAiConnected: Boolean,
     onHomeClick: () -> Unit,
     onSendPrompt: (String) -> Unit,
     onDismissError: () -> Unit,
+    onDismissVoiceError: () -> Unit,
+    onStartVoiceInput: () -> Unit,
+    onStopVoiceInput: () -> Unit,
     onToggleOpenTalk: () -> Unit,
     onSpeakMessage: (String) -> Unit,
     onStopSpeaking: () -> Unit,
@@ -111,6 +120,7 @@ fun ChatVoiceScreen(
 
     val context = LocalContext.current
     var draft by remember { mutableStateOf("") }
+    var localVoiceNotice by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
 
     val totalItems = messages.size + if (streamingReply.isNotBlank()) 1 else 0
@@ -134,22 +144,28 @@ fun ChatVoiceScreen(
                 ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
                 ?.firstOrNull()
             if (!spoken.isNullOrBlank()) {
-                draft = spoken
                 onSendPrompt(spoken)
-                draft = ""
+            } else {
+                localVoiceNotice = "No speech was captured. Check your microphone and try again."
             }
         }
     }
 
     val launchSpeechCapture: () -> Unit = {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to Hydra.exe")
-        }
-        try {
-            speechLauncher.launch(intent)
-        } catch (_: Exception) {
-            onAttachMedia("/status")
+        localVoiceNotice = null
+        if (SpeechRecognizer.isRecognitionAvailable(context)) {
+            onStartVoiceInput()
+        } else {
+            // Fallback to system recognizer dialog if no background RecognitionService is exposed
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to Hydra.exe")
+            }
+            try {
+                speechLauncher.launch(intent)
+            } catch (_: Exception) {
+                localVoiceNotice = "No speech recognition service found on this device. Install or enable Google Speech Services in Android Settings."
+            }
         }
     }
 
@@ -157,10 +173,13 @@ fun ChatVoiceScreen(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            onToggleOpenTalk()
             launchSpeechCapture()
+        } else {
+            localVoiceNotice = "Microphone permission was denied. Enable it in Android Settings to use voice input."
         }
     }
+
+    val activeError = chatError ?: voiceError ?: localVoiceNotice
 
     Column(
         modifier = Modifier
@@ -169,17 +188,30 @@ fun ChatVoiceScreen(
     ) {
         WorkspaceTopBar(
             title = "Chat & Voice",
-            subtitle = "Voice: $voiceProfile • ${if (openTalkEnabled) "OPEN-TALK ON" else "MANUAL"}",
+            subtitle = "Voice: $voiceProfile • ${if (openTalkEnabled) "AUTO-SPEAK ON" else "AUTO-SPEAK OFF"}",
             accent = AccentCyan,
             onHomeClick = onHomeClick,
             trailing = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (isSpeaking) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    IconButton(
+                        onClick = onToggleOpenTalk,
+                        modifier = Modifier.testTag("auto_speak_toggle")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = if (openTalkEnabled) "Disable auto-speak replies" else "Enable auto-speak replies",
+                            tint = if (openTalkEnabled) AccentEmerald else TextSecondary
+                        )
+                    }
+                    if (isSpeaking || isListening) {
                         IconButton(
-                            onClick = onStopSpeaking,
+                            onClick = {
+                                if (isListening) onStopVoiceInput()
+                                if (isSpeaking) onStopSpeaking()
+                            },
                             modifier = Modifier.testTag("barge_in_stop_button")
                         ) {
-                            Icon(Icons.Rounded.Stop, contentDescription = "Stop speech", tint = StatusDanger)
+                            Icon(Icons.Rounded.Stop, contentDescription = "Stop voice", tint = StatusDanger)
                         }
                     }
                     IconButton(
@@ -226,7 +258,7 @@ fun ChatVoiceScreen(
             }
         }
 
-        if (!chatError.isNullOrBlank()) {
+        if (!activeError.isNullOrBlank()) {
             OledCard(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -244,18 +276,22 @@ fun ChatVoiceScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ErrorOutline,
-                        contentDescription = "AI error",
+                        contentDescription = "Error",
                         tint = StatusDanger,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = chatError,
+                        text = activeError,
                         style = MaterialTheme.typography.bodySmall,
                         color = TextPrimary,
                         modifier = Modifier.weight(1f)
                     )
                     IconButton(
-                        onClick = onDismissError,
+                        onClick = {
+                            onDismissError()
+                            onDismissVoiceError()
+                            localVoiceNotice = null
+                        },
                         modifier = Modifier.size(32.dp)
                     ) {
                         Icon(
@@ -314,6 +350,62 @@ fun ChatVoiceScreen(
                             )
                         }
                     }
+                }
+            }
+        }
+
+        // Live Listening Indicator with real mic RMS level meter
+        AnimatedVisibility(visible = isListening) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF071B16))
+                    .border(1.dp, AccentEmerald.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("chat_listening_bar"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    listOf(0.55f, 0.85f, 1.0f, 0.75f, 0.45f).forEach { factor ->
+                        val barDp = (6f + soundLevel * 18f * factor).dp
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(barDp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(AccentEmerald)
+                        )
+                    }
+                }
+                Text(
+                    text = "${(soundLevel * 100).toInt()}%",
+                    fontFamily = JetBrainsMono,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    color = AccentEmerald
+                )
+                Text(
+                    text = partialTranscript.ifBlank { "Listening… speak into your mic" },
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    color = TextPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(StatusDanger.copy(alpha = 0.2f))
+                        .border(1.dp, StatusDanger.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                        .clickable(onClick = onStopVoiceInput)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text("STOP", fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold, fontSize = 10.sp, color = StatusDanger)
                 }
             }
         }
@@ -401,18 +493,21 @@ fun ChatVoiceScreen(
                     .minimumInteractiveComponentSize()
                     .size(44.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(if (openTalkEnabled) AccentCyan else OledSurfaceElevated)
-                    .border(1.dp, AccentCyan.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .background(if (isListening) AccentEmerald else OledSurfaceElevated)
+                    .border(
+                        1.dp,
+                        if (isListening) AccentEmerald else AccentCyan.copy(alpha = 0.55f),
+                        RoundedCornerShape(12.dp)
+                    )
                     .clickable {
-                        if (openTalkEnabled) {
-                            onToggleOpenTalk()
+                        if (isListening) {
+                            onStopVoiceInput()
                         } else {
                             val granted = ContextCompat.checkSelfPermission(
                                 context,
                                 Manifest.permission.RECORD_AUDIO
                             ) == PackageManager.PERMISSION_GRANTED
                             if (granted) {
-                                onToggleOpenTalk()
                                 launchSpeechCapture()
                             } else {
                                 micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -423,9 +518,9 @@ fun ChatVoiceScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = if (openTalkEnabled) Icons.Rounded.GraphicEq else Icons.Rounded.Mic,
-                    contentDescription = "Voice input & Open-Talk",
-                    tint = if (openTalkEnabled) OledBlack else AccentCyan,
+                    imageVector = if (isListening) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                    contentDescription = if (isListening) "Stop listening" else "Start voice input",
+                    tint = if (isListening) OledBlack else AccentCyan,
                     modifier = Modifier.size(20.dp)
                 )
             }

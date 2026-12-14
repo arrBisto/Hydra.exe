@@ -48,11 +48,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -373,68 +376,124 @@ private fun WorkspaceTile(
     workspace: HydraWorkspace,
     onClick: () -> Unit
 ) {
+    val shape = RoundedCornerShape(16.dp)
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(108.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .height(112.dp)
+            .clip(shape)
             .clickable(onClick = onClick)
             .testTag(workspace.testTag),
-        color = OledSurface,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, workspace.accent.copy(alpha = 0.34f))
+        color = Color(0xFF0B0E15),
+        shape = shape,
+        border = BorderStroke(
+            width = 1.25.dp,
+            brush = Brush.linearGradient(
+                colors = listOf(
+                    workspace.accent.copy(alpha = 0.88f),
+                    workspace.accent.copy(alpha = 0.48f),
+                    workspace.accent.copy(alpha = 0.28f)
+                )
+            )
+        )
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
-                    Brush.verticalGradient(
+                    Brush.linearGradient(
                         colors = listOf(
-                            workspace.accent.copy(alpha = 0.11f),
-                            OledSurface
-                        )
+                            workspace.accent.copy(alpha = 0.30f),
+                            workspace.accent.copy(alpha = 0.14f),
+                            Color(0xFF0C0F16)
+                        ),
+                        start = Offset.Zero,
+                        end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY)
                     )
                 )
-                .padding(12.dp)
         ) {
+            // Subtle top-edge frosted glass specular sheen
             Box(
                 modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(workspace.accent.copy(alpha = 0.16f))
-                    .border(1.dp, workspace.accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                    .align(Alignment.TopStart),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = workspace.icon,
-                    contentDescription = workspace.title,
-                    tint = workspace.accent,
-                    modifier = Modifier.size(19.dp)
-                )
-            }
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .align(Alignment.TopCenter)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.05f),
+                                Color.White.copy(alpha = 0.32f),
+                                workspace.accent.copy(alpha = 0.45f),
+                                Color.White.copy(alpha = 0.05f)
+                            )
+                        )
+                    )
+            )
 
-            Column(
+            Box(
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                    .fillMaxSize()
+                    .padding(12.dp)
             ) {
-                Text(
-                    text = workspace.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = workspace.subtitle,
-                    fontFamily = JetBrainsMono,
-                    fontSize = 9.sp,
-                    color = TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(workspace.accent.copy(alpha = 0.28f))
+                        .border(1.dp, workspace.accent.copy(alpha = 0.82f), RoundedCornerShape(11.dp))
+                        .align(Alignment.TopStart),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = workspace.icon,
+                        contentDescription = workspace.title,
+                        tint = workspace.accent,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = workspace.title,
+                        style = MaterialTheme.typography.titleSmall.merge(
+                            TextStyle(
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                letterSpacing = 0.2.sp,
+                                shadow = Shadow(
+                                    color = Color.Black.copy(alpha = 0.75f),
+                                    offset = Offset(0f, 1.5f),
+                                    blurRadius = 3f
+                                )
+                            )
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = workspace.subtitle,
+                        style = TextStyle(
+                            fontFamily = JetBrainsMono,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 10.sp,
+                            color = Color(0xFFE6ECF5),
+                            letterSpacing = 0.1.sp,
+                            shadow = Shadow(
+                                color = Color.Black.copy(alpha = 0.7f),
+                                offset = Offset(0f, 1f),
+                                blurRadius = 2f
+                            )
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }

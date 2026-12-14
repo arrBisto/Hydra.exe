@@ -15,19 +15,23 @@ val TextPrimary = Color(0xFFF4F4F6)
 val TextSecondary = Color(0xFF94A3B8)
 val TextTertiary = Color(0xFF64748B)
 
-// Workspace Neon Accents (matching blueprint)
-val AccentCyan = Color(0xFF00E5FF)       // Chat & Voice
-val AccentIndigo = Color(0xFF6366F1)     // Projects
-val AccentViolet = Color(0xFFA855F7)     // Custom Bots
-val AccentEmerald = Color(0xFF10B981)    // Terminal
-val AccentAmber = Color(0xFFF59E0B)      // Web Agent
-val AccentCobalt = Color(0xFF3B82F6)     // Skills & Plugins
-val AccentCoral = Color(0xFFF43F5E)      // Asset Library
-val AccentMagenta = Color(0xFFEC4899)    // Brain & Memory
-val AccentTeal = Color(0xFF14B8A6)       // Snapshots
-val AccentSilver = Color(0xFF94A3B8)     // Settings
+// Workspace Neon Accents (bright, high-pop on OLED black)
+val AccentCyan = Color(0xFF00F0FF)       // Chat & Voice
+val AccentIndigo = Color(0xFF7B82FF)     // Projects
+val AccentViolet = Color(0xFFC06BFF)     // Custom Bots
+val AccentEmerald = Color(0xFF22E69E)    // Terminal
+val AccentAmber = Color(0xFFFFB526)      // Web Agent
+val AccentCobalt = Color(0xFF569BFF)     // Skills & Plugins
+val AccentCoral = Color(0xFFFF5C7A)      // Asset Library
+val AccentMagenta = Color(0xFFFF61B6)    // Brain & Memory
+val AccentTeal = Color(0xFF24E0CE)       // Snapshots
+val AccentSilver = Color(0xFFCBD5E1)     // Settings
 
 // Status Colors
 val StatusWarning = Color(0xFFF59E0B)
 val StatusDanger = Color(0xFFEF4444)
 val StatusHealthy = Color(0xFF10B981)
+
+// Splash Neon Green
+val NeonGreen = Color(0xFF39FF14)
+val NeonGreenGlow = Color(0xFF00FF66)

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,11 +31,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
@@ -57,12 +62,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.core.KaliProfile
+import com.example.core.KaliWizardState
 import com.example.core.NativeLibStatus
 import com.example.data.db.TerminalLogEntity
 import com.example.ui.KaliArchiveStatus
@@ -87,19 +102,29 @@ fun SandboxTerminalScreen(
     logs: List<TerminalLogEntity>,
     quarantineMode: Boolean,
     kaliArchive: KaliArchiveStatus?,
+    kaliWizardState: KaliWizardState,
     nativeLibChecks: List<NativeLibStatus>,
     nativeLibDirPath: String,
     onHomeClick: () -> Unit,
     onSetQuarantineMode: (Boolean) -> Unit,
     onExecuteCommand: (String) -> Unit,
+    onSelectKaliProfile: (KaliProfile) -> Unit,
+    onStartKaliDownload: (KaliProfile) -> Unit,
+    onCancelKaliWizard: () -> Unit,
+    onRemoveKaliRootfs: () -> Unit,
     onInspectArchive: (Uri) -> Unit,
+    onExtractLocalArchive: (Uri) -> Unit,
     onRefreshNativeChecks: () -> Unit
 ) {
     BackHandler(onBack = onHomeClick)
 
     // 0 = Workspace, 1 = Quarantine, 2 = Kali Rootfs
     var selectedTab by remember { mutableIntStateOf(if (quarantineMode) 1 else 0) }
-    var cmd by remember { mutableStateOf("") }
+    var cmdField by remember { mutableStateOf(TextFieldValue("")) }
+    var historyIndex by remember { mutableIntStateOf(-1) }
+    val clipboard = LocalClipboardManager.current
+    val inputFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
 
     val accent = when (selectedTab) {
@@ -129,16 +154,18 @@ fun SandboxTerminalScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(OledBlack)
+            .navigationBarsPadding()
+            .imePadding()
     ) {
         WorkspaceTopBar(
             title = when (selectedTab) {
                 1 -> "Quarantine Console"
-                2 -> "Kali Rootfs Status"
+                2 -> "Kali Rootfs Wizard"
                 else -> "Kali / Shell"
             },
             subtitle = when (selectedTab) {
                 1 -> "Isolated tmp workspace • No secrets • Air-gapped"
-                2 -> "Not bundled in APK • Offline archive verifier"
+                2 -> "HTTPS download • SHA-256 verify • .tar.xz extract"
                 else -> "App-private POSIX built-ins • Path-locked"
             },
             accent = accent,
@@ -195,224 +222,212 @@ fun SandboxTerminalScreen(
         }
 
         if (selectedTab == 2) {
-            Column(
+            KaliRootfsTabContent(
+                modifier = Modifier.weight(1f),
+                wizardState = kaliWizardState,
+                kaliArchive = kaliArchive,
+                nativeLibChecks = nativeLibChecks,
+                nativeLibDirPath = nativeLibDirPath,
+                onSelectProfile = onSelectKaliProfile,
+                onStartDownload = onStartKaliDownload,
+                onCancelWizard = onCancelKaliWizard,
+                onRemoveRootfs = onRemoveKaliRootfs,
+                onInspectArchive = onInspectArchive,
+                onExtractLocalArchive = onExtractLocalArchive,
+                onRefreshNativeChecks = onRefreshNativeChecks
+            )
+        } else {
+            val filteredLogs = logs.filter { it.quarantined == (selectedTab == 1) }
+            val commandHistory = remember(filteredLogs) {
+                filteredLogs.map { it.command }.distinct().reversed()
+            }
+
+            fun runCurrentCommand() {
+                val toRun = cmdField.text.trim()
+                if (toRun.isNotEmpty()) {
+                    cmdField = TextFieldValue("")
+                    historyIndex = -1
+                    onExecuteCommand(toRun)
+                }
+            }
+
+            fun insertAtCursor(snippet: String) {
+                val text = cmdField.text
+                val start = cmdField.selection.start.coerceIn(0, text.length)
+                val end = cmdField.selection.end.coerceIn(start, text.length)
+                val updated = text.substring(0, start) + snippet + text.substring(end)
+                val newCursor = (start + snippet.length).coerceIn(0, updated.length)
+                cmdField = TextFieldValue(updated, TextRange(newCursor))
+            }
+
+            fun moveCursor(delta: Int) {
+                val target = (cmdField.selection.end + delta).coerceIn(0, cmdField.text.length)
+                cmdField = cmdField.copy(selection = TextRange(target))
+            }
+
+            fun recallHistory(step: Int) {
+                if (commandHistory.isEmpty()) return
+                val nextIndex = (historyIndex + step).coerceIn(-1, commandHistory.lastIndex)
+                historyIndex = nextIndex
+                cmdField = if (nextIndex < 0) {
+                    TextFieldValue("")
+                } else {
+                    val item = commandHistory[nextIndex]
+                    TextFieldValue(item, TextRange(item.length))
+                }
+            }
+
+            fun tabComplete() {
+                val candidates = listOf(
+                    "help", "ls", "pwd", "cat", "write", "echo", "mkdir", "rm",
+                    "mem", "uname", "date", "whoami", "scan", "env", "clear",
+                    "README.txt"
+                )
+                val text = cmdField.text
+                val cursor = cmdField.selection.end.coerceIn(0, text.length)
+                val tokenStart = text.lastIndexOf(' ', (cursor - 1).coerceAtLeast(0))
+                    .let { if (it == -1) 0 else it + 1 }
+                val prefix = text.substring(tokenStart, cursor)
+                if (prefix.isEmpty()) {
+                    insertAtCursor("  ")
+                    return
+                }
+                val match = candidates.firstOrNull {
+                    it.startsWith(prefix, ignoreCase = true) && !it.equals(prefix, ignoreCase = true)
+                }
+                if (match != null) {
+                    val updated = text.substring(0, tokenStart) + match + text.substring(cursor)
+                    val newCursor = tokenStart + match.length
+                    cmdField = TextFieldValue(updated, TextRange(newCursor))
+                } else {
+                    insertAtCursor("  ")
+                }
+            }
+
+            SelectionContainer(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .verticalScroll(rememberScrollState())
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                OledCard(borderColor = AccentAmber.copy(alpha = 0.5f)) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Info,
-                            contentDescription = "Kali download notice",
-                            tint = AccentAmber,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xFF030504)),
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (filteredLogs.isEmpty()) {
+                        item {
                             Text(
-                                text = "Kali Linux Is NOT Auto-Downloaded",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = TextPrimary
-                            )
-                            Text(
-                                text = "The Bootstrap Wizard does not download Kali Linux or execute external rootfs binaries. To stay self-contained and Play-policy compliant, this APK ships with the app-private built-in console instead of bundling proot or downloading external executables.",
-                                style = MaterialTheme.typography.bodySmall,
+                                text = if (selectedTab == 1) {
+                                    "Quarantine sandbox ready (network & vault secrets disabled). Type 'help' to list built-ins."
+                                } else {
+                                    "Workspace sandbox ready. Type 'help' to list built-ins."
+                                },
+                                fontFamily = JetBrainsMono,
+                                fontSize = 11.sp,
                                 color = TextSecondary
                             )
                         }
                     }
-                }
-
-                OledCard(borderColor = AccentCyan.copy(alpha = 0.4f)) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Native Library Probe (jniLibs)", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                    items(filteredLogs, key = { it.id }) { entry ->
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(OledSurfaceElevated)
-                                    .border(1.dp, OledBorder, RoundedCornerShape(8.dp))
-                                    .clickable(onClick = onRefreshNativeChecks)
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.clickable {
+                                    cmdField = TextFieldValue(entry.command, TextRange(entry.command.length))
+                                    historyIndex = -1
+                                    inputFocusRequester.requestFocus()
+                                    keyboardController?.show()
+                                },
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh native library check", tint = AccentCyan, modifier = Modifier.size(12.dp))
-                                Text("Recheck", fontFamily = JetBrainsMono, fontSize = 9.sp, color = AccentCyan)
-                            }
-                        }
-                        Text(
-                            text = "Android SELinux (API 29+) blocks executing .so files downloaded at runtime. These binaries must be compiled into jniLibs/arm64-v8a/ before signing the APK.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                        StatusRow("Target ABI", Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
-                        nativeLibChecks.forEach { lib ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(lib.fileName, fontFamily = JetBrainsMono, fontSize = 11.sp, color = TextPrimary)
-                                    Text(lib.role, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                Text(
+                                    text = if (entry.quarantined) "quarantine$ " else "hydra$ ",
+                                    fontFamily = JetBrainsMono,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = if (entry.quarantined) AccentAmber else AccentEmerald
+                                )
+                                Text(
+                                    text = entry.command,
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 12.sp,
+                                    color = TextPrimary
+                                )
+                                if (entry.exitCode != 0) {
+                                    MonoBadge("EXIT ${entry.exitCode}", StatusDanger)
                                 }
-                                MonoBadge(
-                                    if (lib.bundled) "BUNDLED" else "MISSING",
-                                    if (lib.bundled) AccentEmerald else AccentAmber
+                            }
+                            if (entry.output.isNotBlank()) {
+                                Text(
+                                    text = entry.output,
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp,
+                                    color = if (entry.exitCode == 0) TextSecondary else StatusDanger.copy(alpha = 0.9f)
                                 )
                             }
                         }
-                        Text(
-                            text = "Dir: $nativeLibDirPath",
-                            fontFamily = JetBrainsMono,
-                            fontSize = 9.sp,
-                            color = TextSecondary
-                        )
-                    }
-                }
-
-                OledCard(borderColor = OledBorder) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text("Inspect Offline Rootfs Archive", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-                        Text(
-                            text = "Select a local .tar.xz or .tar.gz archive via Android Storage Access Framework to verify its file size and SHA-256 checksum. Files are read-only verified and never executed.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                        Button(
-                            onClick = { archivePicker.launch(arrayOf("application/x-xz", "application/gzip", "application/x-tar", "application/octet-stream", "*/*")) },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = OledBlack),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(46.dp)
-                                .testTag("kali_inspect_archive_button")
-                        ) {
-                            Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Verify Offline Archive (SHA-256)", fontSize = 12.sp)
-                        }
-
-                        if (kaliArchive != null) {
-                            val mb = kaliArchive.sizeBytes / (1024f * 1024f)
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(OledSurfaceElevated)
-                                    .border(1.dp, AccentEmerald.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Text("VERIFIED (READ-ONLY)", fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold, fontSize = 10.sp, color = AccentEmerald)
-                                Text("File: ${kaliArchive.fileName}", fontFamily = JetBrainsMono, fontSize = 10.sp, color = TextPrimary)
-                                Text("Size: ${String.format(Locale.US, "%.2f MB", mb)}", fontFamily = JetBrainsMono, fontSize = 10.sp, color = TextSecondary)
-                                Text("SHA-256: ${kaliArchive.sha256Short}", fontFamily = JetBrainsMono, fontSize = 10.sp, color = AccentCyan)
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            val filteredLogs = logs.filter { it.quarantined == (selectedTab == 1) }
-
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .background(Color(0xFF030504)),
-                contentPadding = PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (filteredLogs.isEmpty()) {
-                    item {
-                        Text(
-                            text = if (selectedTab == 1) {
-                                "Quarantine sandbox ready (network & vault secrets disabled). Type 'help' to list built-ins."
-                            } else {
-                                "Workspace sandbox ready. Type 'help' to list built-ins."
-                            },
-                            fontFamily = JetBrainsMono,
-                            fontSize = 11.sp,
-                            color = TextSecondary
-                        )
-                    }
-                }
-                items(filteredLogs, key = { it.id }) { entry ->
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = if (entry.quarantined) "quarantine$ " else "hydra$ ",
-                                fontFamily = JetBrainsMono,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = if (entry.quarantined) AccentAmber else AccentEmerald
-                            )
-                            Text(
-                                text = entry.command,
-                                fontFamily = JetBrainsMono,
-                                fontSize = 12.sp,
-                                color = TextPrimary
-                            )
-                            if (entry.exitCode != 0) {
-                                MonoBadge("EXIT ${entry.exitCode}", StatusDanger)
-                            }
-                        }
-                        if (entry.output.isNotBlank()) {
-                            Text(
-                                text = entry.output,
-                                fontFamily = JetBrainsMono,
-                                fontSize = 11.sp,
-                                lineHeight = 16.sp,
-                                color = if (entry.exitCode == 0) TextSecondary else StatusDanger.copy(alpha = 0.9f)
-                            )
-                        }
                     }
                 }
             }
 
-            // Quick command chips
+            // Quick runnable command chips
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                listOf("help", "ls", "mem", "uname", "date", "cat README.txt", "scan README.txt", "clear").forEach { quick ->
+                listOf("help", "ls", "pwd", "mem", "uname", "date", "cat README.txt", "scan README.txt", "clear").forEach { quick ->
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(OledSurface)
-                            .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                            .clickable { onExecuteCommand(quick) }
+                            .border(1.dp, accent.copy(alpha = 0.42f), RoundedCornerShape(8.dp))
+                            .clickable {
+                                historyIndex = -1
+                                onExecuteCommand(quick)
+                            }
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
-                        Text(quick, fontFamily = JetBrainsMono, fontSize = 10.sp, color = accent)
+                        Text(quick, fontFamily = JetBrainsMono, fontSize = 10.sp, fontWeight = FontWeight.Medium, color = accent)
                     }
+                }
+            }
+
+            // Termux-style Extra Keys / QoL Shortcut Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(OledSurfaceElevated)
+                    .border(1.dp, OledBorder)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TerminalKeyChip("TAB", accent, highlight = true) { tabComplete() }
+                TerminalKeyChip("↑", TextPrimary) { recallHistory(1) }
+                TerminalKeyChip("↓", TextPrimary) { recallHistory(-1) }
+                TerminalKeyChip("←", TextPrimary) { moveCursor(-1) }
+                TerminalKeyChip("→", TextPrimary) { moveCursor(1) }
+                TerminalKeyChip("HOME", TextSecondary) { cmdField = cmdField.copy(selection = TextRange(0)) }
+                TerminalKeyChip("END", TextSecondary) { cmdField = cmdField.copy(selection = TextRange(cmdField.text.length)) }
+                TerminalKeyChip("^C", StatusDanger) {
+                    cmdField = TextFieldValue("")
+                    historyIndex = -1
+                }
+                TerminalKeyChip("^L", AccentCyan) { onExecuteCommand("clear") }
+                TerminalKeyChip("PASTE", AccentCyan) {
+                    val clip = clipboard.getText()?.text.orEmpty()
+                    if (clip.isNotEmpty()) insertAtCursor(clip)
+                }
+                listOf("/", "-", "--", "~", "|", "&&", ">", ">>", ".", "*", "_", "\"", "'", "$").forEach { sym ->
+                    TerminalKeyChip(sym, accent) { insertAtCursor(sym) }
                 }
             }
 
@@ -421,29 +436,61 @@ fun SandboxTerminalScreen(
                     .fillMaxWidth()
                     .background(OledBlack)
                     .border(1.dp, OledBorder)
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .imePadding()
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(OledSurfaceElevated)
+                        .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                        .clickable {
+                            inputFocusRequester.requestFocus()
+                            keyboardController?.show()
+                        }
+                        .testTag("terminal_show_keyboard_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Keyboard,
+                        contentDescription = "Show keyboard",
+                        tint = accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
                 OutlinedTextField(
-                    value = cmd,
-                    onValueChange = { cmd = it },
+                    value = cmdField,
+                    onValueChange = {
+                        cmdField = it
+                        historyIndex = -1
+                    },
                     placeholder = {
-                        Text("Type sandbox command (help, ls, mem)...", fontFamily = JetBrainsMono, fontSize = 11.sp, color = TextSecondary)
+                        Text("Type command (help, ls, mem)...", fontFamily = JetBrainsMono, fontSize = 11.sp, color = TextSecondary)
                     },
                     singleLine = true,
                     textStyle = TextStyle(fontFamily = JetBrainsMono, fontSize = 12.sp, color = TextPrimary),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Ascii,
+                        autoCorrectEnabled = false,
+                        imeAction = ImeAction.Send
+                    ),
+                    keyboardActions = KeyboardActions(onSend = { runCurrentCommand() }),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = accent,
                         unfocusedBorderColor = OledBorder,
                         focusedContainerColor = OledSurface,
-                        unfocusedContainerColor = OledSurface
+                        unfocusedContainerColor = OledSurface,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        cursorColor = accent
                     ),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier
                         .weight(1f)
+                        .focusRequester(inputFocusRequester)
                         .testTag("terminal_command_input")
                 )
                 Box(
@@ -452,13 +499,7 @@ fun SandboxTerminalScreen(
                         .size(46.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(accent)
-                        .clickable {
-                            if (cmd.isNotBlank()) {
-                                val toRun = cmd
-                                cmd = ""
-                                onExecuteCommand(toRun)
-                            }
-                        }
+                        .clickable { runCurrentCommand() }
                         .testTag("terminal_run_button"),
                     contentAlignment = Alignment.Center
                 ) {
@@ -466,6 +507,37 @@ fun SandboxTerminalScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TerminalKeyChip(
+    label: String,
+    textColor: Color,
+    highlight: Boolean = false,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (highlight) textColor.copy(alpha = 0.16f) else OledBlack)
+            .border(
+                width = 1.dp,
+                color = if (highlight) textColor.copy(alpha = 0.65f) else OledBorder,
+                shape = RoundedCornerShape(7.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+            .testTag("terminal_key_${label.lowercase()}"),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontFamily = JetBrainsMono,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+            color = textColor
+        )
     }
 }
 

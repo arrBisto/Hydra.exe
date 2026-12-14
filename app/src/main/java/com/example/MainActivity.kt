@@ -21,6 +21,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,6 +42,7 @@ import com.example.ui.screens.SandboxTerminalScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SkillsPluginsScreen
 import com.example.ui.screens.SnapshotsScreen
+import com.example.ui.screens.SplashScreen
 import com.example.ui.screens.SplashWizardScreen
 import com.example.ui.screens.WebAgentScreen
 import com.example.ui.theme.AccentCyan
@@ -88,9 +90,14 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
     val chatError by vm.chatError.collectAsStateWithLifecycle()
     val taskStage by vm.taskStage.collectAsStateWithLifecycle()
     val isSpeaking by vm.isSpeaking.collectAsStateWithLifecycle()
+    val isListening by vm.isListening.collectAsStateWithLifecycle()
+    val partialTranscript by vm.partialTranscript.collectAsStateWithLifecycle()
+    val soundLevel by vm.soundLevel.collectAsStateWithLifecycle()
+    val voiceError by vm.voiceError.collectAsStateWithLifecycle()
     val openTalkEnabled by vm.openTalkEnabled.collectAsStateWithLifecycle()
     val quarantineMode by vm.quarantineMode.collectAsStateWithLifecycle()
     val kaliArchive by vm.kaliArchive.collectAsStateWithLifecycle()
+    val kaliWizardState by vm.kaliWizardState.collectAsStateWithLifecycle()
     val scannedModels by vm.scannedModels.collectAsStateWithLifecycle()
     val isScanningModels by vm.isScanningModels.collectAsStateWithLifecycle()
     val nativeLibChecks by vm.nativeLibChecks.collectAsStateWithLifecycle()
@@ -99,7 +106,8 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
     val wizardRunning by vm.wizardRunning.collectAsStateWithLifecycle()
     val statusBanner by vm.statusBanner.collectAsStateWithLifecycle()
 
-    var showWizard by remember { mutableStateOf(!settings.wizardCompleted) }
+    var showSplash by rememberSaveable { mutableStateOf(true) }
+    var showWizard by rememberSaveable { mutableStateOf(!settings.wizardCompleted) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(statusBanner) {
@@ -115,27 +123,43 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
             .fillMaxSize()
             .background(OledBlack)
     ) {
-        if (showWizard) {
-            SplashWizardScreen(
-                currentStep = wizardStep,
-                logs = wizardLogs,
-                isRunning = wizardRunning,
-                scannedModelCount = scannedModels.size,
-                bundledLibsCount = nativeLibChecks.count { it.bundled },
-                isScanningModels = isScanningModels,
-                onScanModelFolder = vm::scanModelFolder,
-                onRunBootstrap = { vm.runBootstrapWizard { showWizard = false } },
-                onSkipToLauncher = {
-                    vm.prefs.update { it.copy(wizardCompleted = true) }
-                    showWizard = false
-                }
-            )
-        } else {
-            AnimatedContent(
-                targetState = activeWorkspace,
-                transitionSpec = { fadeIn() togetherWith fadeOut() },
-                label = "workspace_transition"
-            ) { workspace ->
+        AnimatedContent(
+            targetState = when {
+                showSplash -> 0
+                showWizard -> 1
+                else -> 2
+            },
+            transitionSpec = { fadeIn() togetherWith fadeOut() },
+            label = "app_entry_transition"
+        ) { stage ->
+            if (stage == 0) {
+                SplashScreen(
+                    onStartClick = {
+                        showWizard = !settings.wizardCompleted
+                        showSplash = false
+                    }
+                )
+            } else if (stage == 1) {
+                SplashWizardScreen(
+                    currentStep = wizardStep,
+                    logs = wizardLogs,
+                    isRunning = wizardRunning,
+                    scannedModelCount = scannedModels.size,
+                    bundledLibsCount = nativeLibChecks.count { it.bundled },
+                    isScanningModels = isScanningModels,
+                    onScanModelFolder = vm::scanModelFolder,
+                    onRunBootstrap = { vm.runBootstrapWizard { showWizard = false } },
+                    onSkipToLauncher = {
+                        vm.prefs.update { it.copy(wizardCompleted = true) }
+                        showWizard = false
+                    }
+                )
+            } else {
+                AnimatedContent(
+                    targetState = activeWorkspace,
+                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                    label = "workspace_transition"
+                ) { workspace ->
                 when (workspace) {
                     null -> CommandLauncherScreen(
                         telemetry = telemetry,
@@ -161,12 +185,19 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         chatError = chatError,
                         taskStage = taskStage,
                         isSpeaking = isSpeaking,
+                        isListening = isListening,
+                        partialTranscript = partialTranscript,
+                        soundLevel = soundLevel,
+                        voiceError = voiceError,
                         openTalkEnabled = openTalkEnabled,
                         voiceProfile = settings.activeVoiceProfile,
                         isLiveAiConnected = vm.isLiveAiConnected,
                         onHomeClick = vm::returnHome,
                         onSendPrompt = { vm.sendChatPrompt(it) },
                         onDismissError = vm::dismissChatError,
+                        onDismissVoiceError = vm::dismissVoiceError,
+                        onStartVoiceInput = { vm.startVoiceInput() },
+                        onStopVoiceInput = vm::stopVoiceInput,
                         onToggleOpenTalk = vm::toggleOpenTalk,
                         onSpeakMessage = vm::speakMessage,
                         onStopSpeaking = vm::stopSpeaking,
@@ -200,12 +231,18 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         logs = terminalLogs,
                         quarantineMode = quarantineMode,
                         kaliArchive = kaliArchive,
+                        kaliWizardState = kaliWizardState,
                         nativeLibChecks = nativeLibChecks,
                         nativeLibDirPath = vm.nativeLibDirPath,
                         onHomeClick = vm::returnHome,
                         onSetQuarantineMode = vm::setQuarantineMode,
                         onExecuteCommand = vm::executeSandboxCommand,
+                        onSelectKaliProfile = vm::selectKaliProfile,
+                        onStartKaliDownload = vm::startKaliDownloadWizard,
+                        onCancelKaliWizard = vm::cancelKaliWizard,
+                        onRemoveKaliRootfs = vm::removeKaliRootfs,
                         onInspectArchive = vm::inspectOfflineRootfsArchive,
+                        onExtractLocalArchive = vm::extractLocalKaliArchive,
                         onRefreshNativeChecks = vm::refreshNativeChecks
                     )
 
@@ -264,6 +301,7 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         onImportBrainpack = vm::importBrainpack,
                         onShowMessage = vm::showBanner
                     )
+                    }
                 }
             }
         }

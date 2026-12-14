@@ -3,11 +3,13 @@ package com.example.ui.screens
 import android.annotation.SuppressLint
 import android.net.Uri
 import android.os.Build
-import android.view.View
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -47,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,6 +62,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.ui.components.WorkspaceTopBar
 import com.example.ui.theme.AccentAmber
 import com.example.ui.theme.JetBrainsMono
@@ -70,6 +76,31 @@ import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import org.json.JSONTokener
+
+private class ManagedWebViewHolder {
+    var view: WebView? = null
+    var destroyed: Boolean = false
+
+    fun destroyOnce(target: WebView?) {
+        val wv = target ?: view ?: return
+        if (destroyed && view == null) return
+        if (view === wv) {
+            destroyed = true
+            view = null
+        }
+        try {
+            wv.stopLoading()
+            wv.webChromeClient = null
+            wv.webViewClient = WebViewClient()
+            wv.onPause()
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.removeAllViews()
+            wv.destroy()
+        } catch (_: Exception) {
+            // Ignore teardown errors if the renderer subprocess already terminated
+        }
+    }
+}
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -86,28 +117,23 @@ fun WebAgentScreen(
     var rendererCrashed by remember { mutableStateOf(false) }
     var crashMessage by remember { mutableStateOf<String?>(null) }
     var webViewGeneration by remember { mutableIntStateOf(0) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var webViewDisposed by remember { mutableStateOf(false) }
+    val holder = remember(webViewGeneration) { ManagedWebViewHolder() }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    fun destroyWebViewSafely(wv: WebView?) {
-        if (wv == null) return
-        try {
-            wv.stopLoading()
-            wv.onPause()
-            (wv.parent as? ViewGroup)?.removeView(wv)
-            wv.removeAllViews()
-            wv.destroy()
-        } catch (_: Exception) {
-            // Ignore teardown errors on already-terminated renderer
+    DisposableEffect(lifecycleOwner, holder) {
+        val observer = LifecycleEventObserver { _, event ->
+            val wv = holder.view ?: return@LifecycleEventObserver
+            if (holder.destroyed) return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> runCatching { wv.onPause() }
+                Lifecycle.Event.ON_RESUME -> runCatching { wv.onResume() }
+                else -> Unit
+            }
         }
-    }
-
-    DisposableEffect(webViewGeneration) {
-        webViewDisposed = false
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            webViewDisposed = true
-            destroyWebViewSafely(webViewRef)
-            webViewRef = null
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -123,15 +149,16 @@ fun WebAgentScreen(
         if (rendererCrashed) {
             rendererCrashed = false
             crashMessage = null
+            marksEnabled = false
             webViewGeneration++
-        } else if (!webViewDisposed) {
-            webViewRef?.loadUrl(candidate)
+        } else if (!holder.destroyed) {
+            holder.view?.loadUrl(candidate)
         }
     }
 
     fun toggleSetOfMark() {
-        val wv = webViewRef
-        if (wv == null || webViewDisposed || rendererCrashed) return
+        val wv = holder.view
+        if (wv == null || holder.destroyed || rendererCrashed) return
         val next = !marksEnabled
         marksEnabled = next
         val js = if (next) {
@@ -148,7 +175,7 @@ fun WebAgentScreen(
                 var b = document.createElement('span');
                 b.className = 'hydra-som-badge';
                 b.textContent = '[' + (idx++) + ']';
-                b.style.cssText = 'position:fixed;z-index:2147483647;background:#F59E0B;color:#000;font-family:monospace;font-size:10px;font-weight:bold;padding:1px 3px;border-radius:3px;pointer-events:none;left:' + Math.max(0,r.left) + 'px;top:' + Math.max(0,r.top) + 'px;';
+                b.style.cssText = 'position:fixed;z-index:2147483647;background:#FFB526;color:#000;font-family:monospace;font-size:10px;font-weight:bold;padding:1px 3px;border-radius:3px;pointer-events:none;left:' + Math.max(0,r.left) + 'px;top:' + Math.max(0,r.top) + 'px;';
                 document.body.appendChild(b);
               });
             })();
@@ -288,20 +315,20 @@ fun WebAgentScreen(
                 }
             }
         } else {
-            androidx.compose.runtime.key(webViewGeneration) {
+            key(webViewGeneration) {
                 AndroidView(
                     factory = { context ->
                         WebView(context).apply {
-                            // Software layer reduces GPU/renderer crashes on constrained virtual displays
-                            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
+                            settings.cacheMode = WebSettings.LOAD_DEFAULT
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
                             settings.mediaPlaybackRequiresUserGesture = true
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                 settings.safeBrowsingEnabled = true
-                                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                                // Keep renderer alive while visible so Android doesn't eagerly SIGKILL it (code -1)
+                                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                             }
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -314,7 +341,7 @@ fun WebAgentScreen(
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
-                                    if (!url.isNullOrBlank() && !webViewDisposed) {
+                                    if (!url.isNullOrBlank() && !holder.destroyed) {
                                         currentUrl = url
                                         urlInput = url
                                     }
@@ -340,22 +367,26 @@ fun WebAgentScreen(
                                     } else {
                                         false
                                     }
-                                    destroyWebViewSafely(view)
-                                    webViewRef = null
-                                    marksEnabled = false
-                                    crashMessage = if (crashed) {
-                                        "The page renderer crashed and was safely isolated. Try restarting with a lighter page."
-                                    } else {
-                                        "The system reclaimed the browser renderer to free memory. Tap Restart Browser to continue."
+                                    // Defer state swap so AndroidView.onRelease destroys the WebView exactly once
+                                    mainHandler.post {
+                                        marksEnabled = false
+                                        crashMessage = if (crashed) {
+                                            "The page renderer crashed and was safely isolated. Tap Restart Browser to continue."
+                                        } else {
+                                            "The system reclaimed the browser renderer to free memory. Tap Restart Browser to continue."
+                                        }
+                                        rendererCrashed = true
                                     }
-                                    rendererCrashed = true
                                     // Return true so Chromium does not terminate the host app process
                                     return true
                                 }
                             }
+                            holder.view = this
                             loadUrl(currentUrl)
-                            webViewRef = this
                         }
+                    },
+                    onRelease = { releasedView ->
+                        holder.destroyOnce(releasedView)
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -388,8 +419,8 @@ fun WebAgentScreen(
             }
             Button(
                 onClick = {
-                    val wv = webViewRef
-                    if (wv == null || webViewDisposed || rendererCrashed) return@Button
+                    val wv = holder.view
+                    if (wv == null || holder.destroyed || rendererCrashed) return@Button
                     val title = wv.title ?: "Web Page"
                     try {
                         wv.evaluateJavascript("(document.body ? document.body.innerText.slice(0, 2000) : '')") { result ->

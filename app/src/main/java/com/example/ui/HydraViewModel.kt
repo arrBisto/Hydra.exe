@@ -26,6 +26,10 @@ import com.example.core.EncryptedVaultStore
 import com.example.core.FirebaseAiRepository
 import com.example.core.HydraPreferences
 import com.example.core.HydraSettings
+import com.example.core.KaliProfile
+import com.example.core.KaliRootfsManager
+import com.example.core.KaliWizardPhase
+import com.example.core.KaliWizardState
 import com.example.core.LocalModelScanner
 import com.example.core.NativeLibStatus
 import com.example.core.SandboxShellRunner
@@ -79,11 +83,16 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
     private val telemetryMonitor = DeviceTelemetryMonitor(application)
     private val shellRunner = SandboxShellRunner(application)
     private val modelScanner = LocalModelScanner(application)
+    private val kaliRootfsManager = KaliRootfsManager(application)
     val prefs = HydraPreferences(application)
     val voiceController = VoiceController(application)
 
     val settings: StateFlow<HydraSettings> = prefs.settings
     val isSpeaking: StateFlow<Boolean> = voiceController.isSpeaking
+    val isListening: StateFlow<Boolean> = voiceController.isListening
+    val partialTranscript: StateFlow<String> = voiceController.partialTranscript
+    val soundLevel: StateFlow<Float> = voiceController.soundLevel
+    val voiceError: StateFlow<String?> = voiceController.voiceError
 
     val messages: StateFlow<List<ChatMessageEntity>> = repo.messages
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -155,6 +164,15 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _kaliArchive = MutableStateFlow<KaliArchiveStatus?>(null)
     val kaliArchive: StateFlow<KaliArchiveStatus?> = _kaliArchive.asStateFlow()
+
+    private val _kaliWizardState = MutableStateFlow(
+        KaliWizardState(
+            freeStorageBytes = kaliRootfsManager.availableStorageBytes(),
+            installed = kaliRootfsManager.readInstalledInfo()
+        )
+    )
+    val kaliWizardState: StateFlow<KaliWizardState> = _kaliWizardState.asStateFlow()
+    private var kaliWizardJob: Job? = null
 
     private val _scannedModels = MutableStateFlow(modelScanner.loadSavedModels())
     val scannedModels: StateFlow<List<ScannedModel>> = _scannedModels.asStateFlow()
@@ -439,6 +457,35 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = if (next) "Open-Talk active (${settings.value.activeVoiceProfile})" else "Open-Talk paused"
     }
 
+    fun startVoiceInput(onTranscriptReady: ((String) -> Unit)? = null) {
+        val app = getApplication<Application>()
+        val granted = ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            _chatError.value = "Microphone permission is required for voice input. Allow it when prompted."
+            _statusBanner.value = _chatError.value
+            return
+        }
+        voiceController.startListening { spoken ->
+            if (onTranscriptReady != null) {
+                onTranscriptReady(spoken)
+            } else {
+                sendChatPrompt(spoken)
+            }
+        }
+    }
+
+    fun stopVoiceInput() {
+        voiceController.stopListening()
+    }
+
+    fun cancelVoiceInput() {
+        voiceController.cancelListening()
+    }
+
+    fun dismissVoiceError() {
+        voiceController.clearError()
+    }
+
     fun speakMessage(text: String) {
         voiceController.speakChunked(text, settings.value.activeVoiceProfile)
     }
@@ -616,6 +663,87 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 _statusBanner.value = "Could not read archive: ${e.localizedMessage ?: "unknown error"}"
             }
+        }
+    }
+
+    fun selectKaliProfile(profile: KaliProfile) {
+        if (_kaliWizardState.value.isBusy) return
+        _kaliWizardState.value = _kaliWizardState.value.copy(
+            selectedProfile = profile,
+            errorMessage = null
+        )
+    }
+
+    fun startKaliDownloadWizard(profile: KaliProfile) {
+        if (_kaliWizardState.value.isBusy) return
+        kaliWizardJob?.cancel()
+        kaliWizardJob = viewModelScope.launch {
+            try {
+                val result = kaliRootfsManager.downloadVerifyAndExtract(profile) { progressState ->
+                    _kaliWizardState.value = progressState
+                }
+                if (result.phase == KaliWizardPhase.READY) {
+                    _statusBanner.value = "Kali ${profile.label} downloaded & extracted!"
+                } else if (result.errorMessage != null) {
+                    _statusBanner.value = "Kali wizard error: ${result.errorMessage}"
+                }
+            } catch (_: CancellationException) {
+                _kaliWizardState.value = _kaliWizardState.value.copy(
+                    phase = KaliWizardPhase.IDLE,
+                    progress = 0f,
+                    statusMessage = "Download/extraction cancelled.",
+                    errorMessage = null,
+                    installed = kaliRootfsManager.readInstalledInfo(),
+                    freeStorageBytes = kaliRootfsManager.availableStorageBytes()
+                )
+                _statusBanner.value = "Kali setup cancelled (temp files cleaned)."
+            }
+        }
+    }
+
+    fun extractLocalKaliArchive(uri: Uri) {
+        if (_kaliWizardState.value.isBusy) return
+        kaliWizardJob?.cancel()
+        kaliWizardJob = viewModelScope.launch {
+            try {
+                val result = kaliRootfsManager.extractFromLocalUri(uri) { progressState ->
+                    _kaliWizardState.value = progressState
+                }
+                if (result.phase == KaliWizardPhase.READY) {
+                    _statusBanner.value = "Extracted local Kali archive!"
+                } else if (result.errorMessage != null) {
+                    _statusBanner.value = "Extract failed: ${result.errorMessage}"
+                }
+            } catch (_: CancellationException) {
+                _kaliWizardState.value = _kaliWizardState.value.copy(
+                    phase = KaliWizardPhase.IDLE,
+                    progress = 0f,
+                    statusMessage = "Extraction cancelled.",
+                    errorMessage = null,
+                    installed = kaliRootfsManager.readInstalledInfo(),
+                    freeStorageBytes = kaliRootfsManager.availableStorageBytes()
+                )
+                _statusBanner.value = "Kali extraction cancelled."
+            }
+        }
+    }
+
+    fun cancelKaliWizard() {
+        kaliWizardJob?.cancel()
+        kaliWizardJob = null
+    }
+
+    fun removeKaliRootfs() {
+        if (_kaliWizardState.value.isBusy) return
+        viewModelScope.launch {
+            kaliRootfsManager.removeInstalledRootfs()
+            _kaliWizardState.value = KaliWizardState(
+                selectedProfile = _kaliWizardState.value.selectedProfile,
+                freeStorageBytes = kaliRootfsManager.availableStorageBytes(),
+                statusMessage = "Deleted extracted Kali rootfs.",
+                installed = null
+            )
+            _statusBanner.value = "Kali rootfs deleted & storage reclaimed."
         }
     }
 
