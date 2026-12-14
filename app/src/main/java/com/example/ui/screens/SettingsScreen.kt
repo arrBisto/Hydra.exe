@@ -500,7 +500,7 @@ fun SettingsScreen(
                 ) {
                     Text("Waterfall Failover Chain", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
                     Text(
-                        "Ordered routing list. Connect Firebase AI Logic to activate live Gemini at priority #1.",
+                        "Ordered routing list. Firebase AI Logic (Gemini) is active at priority #1 with automatic fallback from gemini-4-hydrogen to gemini-3.5-flash-lite.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )

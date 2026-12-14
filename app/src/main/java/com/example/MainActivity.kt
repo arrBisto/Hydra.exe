@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.core.configureAppCheck
 import com.example.ui.HydraViewModel
 import com.example.ui.HydraWorkspace
 import com.example.ui.screens.AssetLibraryScreen
@@ -51,6 +52,7 @@ import com.example.ui.theme.TextPrimary
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(OledBlack.toArgb()),
             navigationBarStyle = SystemBarStyle.dark(OledBlack.toArgb())
@@ -82,6 +84,8 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
     val terminalLogs by vm.terminalLogs.collectAsStateWithLifecycle()
     val waterfallNodes by vm.waterfallNodes.collectAsStateWithLifecycle()
     val isGenerating by vm.isGenerating.collectAsStateWithLifecycle()
+    val streamingReply by vm.streamingReply.collectAsStateWithLifecycle()
+    val chatError by vm.chatError.collectAsStateWithLifecycle()
     val taskStage by vm.taskStage.collectAsStateWithLifecycle()
     val isSpeaking by vm.isSpeaking.collectAsStateWithLifecycle()
     val openTalkEnabled by vm.openTalkEnabled.collectAsStateWithLifecycle()
@@ -140,7 +144,7 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                             ?.substringBeforeLast(".")
                             ?.take(12)
                             ?.uppercase()
-                            ?: "3B SAMPLE",
+                            ?: "GEMINI LIVE",
                         activeBotsCount = bots.count { it.isEnabled },
                         swarmOnlineCount = waterfallNodes.count { it.tierType == "Cloud" && it.status == "Active" },
                         openTalkEnabled = openTalkEnabled,
@@ -153,6 +157,8 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                     HydraWorkspace.CHAT -> ChatVoiceScreen(
                         messages = messages,
                         isGenerating = isGenerating,
+                        streamingReply = streamingReply,
+                        chatError = chatError,
                         taskStage = taskStage,
                         isSpeaking = isSpeaking,
                         openTalkEnabled = openTalkEnabled,
@@ -160,6 +166,7 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         isLiveAiConnected = vm.isLiveAiConnected,
                         onHomeClick = vm::returnHome,
                         onSendPrompt = { vm.sendChatPrompt(it) },
+                        onDismissError = vm::dismissChatError,
                         onToggleOpenTalk = vm::toggleOpenTalk,
                         onSpeakMessage = vm::speakMessage,
                         onStopSpeaking = vm::stopSpeaking,

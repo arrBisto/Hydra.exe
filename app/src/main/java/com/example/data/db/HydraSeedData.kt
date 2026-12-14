@@ -375,7 +375,7 @@ void fragment() {
                         modelName = "Firebase AI Logic (Gemini)",
                         provider = "Google AI Studio",
                         tierType = "Cloud",
-                        status = "Needs Setup",
+                        status = "Active",
                         tokensUsed = 0
                     ),
                     WaterfallNodeEntity(

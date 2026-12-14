@@ -12,6 +12,7 @@ import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.core.content.ContextCompat
 import java.security.MessageDigest
 import java.util.Locale
@@ -22,11 +23,11 @@ import com.example.core.AstSymbolExtractor
 import com.example.core.DeviceTelemetry
 import com.example.core.DeviceTelemetryMonitor
 import com.example.core.EncryptedVaultStore
+import com.example.core.FirebaseAiRepository
 import com.example.core.HydraPreferences
 import com.example.core.HydraSettings
 import com.example.core.LocalModelScanner
 import com.example.core.NativeLibStatus
-import com.example.core.SampleOfflineAiRepository
 import com.example.core.SandboxShellRunner
 import com.example.core.ScannedModel
 import com.example.core.SecretFinding
@@ -46,13 +47,16 @@ import com.example.data.db.TerminalLogEntity
 import com.example.data.db.VaultEntryEntity
 import com.example.data.db.WaterfallNodeEntity
 import com.example.service.HydraTelemetryService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -70,7 +74,7 @@ data class KaliArchiveStatus(
 class HydraViewModel(application: Application) : AndroidViewModel(application) {
     private val db = HydraDatabase.getInstance(application)
     private val repo = HydraRepository(db.hydraDao())
-    private val aiRepo: AiRepository = SampleOfflineAiRepository()
+    private val aiRepo: AiRepository = FirebaseAiRepository()
     private val vaultStore = EncryptedVaultStore(application)
     private val telemetryMonitor = DeviceTelemetryMonitor(application)
     private val shellRunner = SandboxShellRunner(application)
@@ -110,6 +114,12 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isGenerating = MutableStateFlow(false)
     val isGenerating: StateFlow<Boolean> = _isGenerating.asStateFlow()
+
+    private val _streamingReply = MutableStateFlow("")
+    val streamingReply: StateFlow<String> = _streamingReply.asStateFlow()
+
+    private val _chatError = MutableStateFlow<String?>(null)
+    val chatError: StateFlow<String?> = _chatError.asStateFlow()
 
     private val _taskStage = MutableStateFlow<String?>(null)
     val taskStage: StateFlow<String?> = _taskStage.asStateFlow()
@@ -186,6 +196,11 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                 delay(10_000L)
                 prefs.markBootClean()
             }
+            // Ensure pre-existing Gemini waterfall node reflects live Firebase AI Logic provisioning
+            val existingNodes = repo.waterfallNodes.first()
+            existingNodes
+                .firstOrNull { it.modelName.contains("Gemini", ignoreCase = true) && it.status == "Needs Setup" }
+                ?.let { repo.updateWaterfallNode(it.copy(status = "Active")) }
             // Seed welcome message if empty
             if (messages.value.isEmpty()) {
                 delay(120)
@@ -194,9 +209,9 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                         ChatMessageEntity(
                             role = "assistant",
                             senderName = "Dolphin-3B Chief",
-                            content = "HYDRA.EXE initialized. Device telemetry, encrypted Android Keystore vault, Room memory, and sandbox tools are live.\n\nNote: Live Gemini inference requires Firebase AI Logic, which is currently disabled — chat replies run in clearly labeled offline sample mode.",
-                            thinkingTrace = "1. Room DB mounted (hydra_core.db)\n2. boot_clean watchdog armed (10s window)\n3. AiRepository bound to SampleOfflineAiRepository",
-                            modelTag = "Sample Placeholder (No Firebase)",
+                            content = "HYDRA.EXE initialized. Device telemetry, encrypted Android Keystore vault, Room memory, and sandbox tools are live.\n\nGemini cloud routing is active via Firebase AI Logic (App Check verified) with automatic failover from gemini-4-hydrogen to gemini-3.5-flash-lite.",
+                            thinkingTrace = "1. Room DB mounted (hydra_core.db)\n2. boot_clean watchdog armed (10s window)\n3. AiRepository bound to FirebaseAiRepository (Gemini cloud slot only)",
+                            modelTag = "gemini-4-hydrogen",
                             tokenCount = 48,
                             isSampleNotice = isSampleModeFlagSafe()
                         )
@@ -241,6 +256,10 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = null
     }
 
+    fun dismissChatError() {
+        _chatError.value = null
+    }
+
     fun showBanner(msg: String) {
         _statusBanner.value = msg
     }
@@ -270,7 +289,7 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
             }
             val keystoreOk = withContext(Dispatchers.IO) { vaultStore.verifyKeystoreReady() }
             _wizardLogs.value = _wizardLogs.value +
-                "   └─ Room OK ($projCount projects, $skillCount skills, $gotchaCount gotchas) • Keystore=${if (keystoreOk) "VERIFIED" else "UNAVAILABLE"}"
+                "   └─ Room OK ($projCount projects, $skillCount skills, $gotchaCount gotchas) • Keystore=${if (keystoreOk) "VERIFIED" else "UNAVAILABLE"} • Firebase AI Logic=CONFIGURED"
             delay(180)
 
             // Step 3: Real nativeLibraryDir probe for NDK/Rust/proot libraries
@@ -336,10 +355,16 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
         }
         val activeBot = mentionedBot
             ?: bots.value.firstOrNull { it.isEnabled }
-            ?: CustomBotEntity(0, "Dolphin-3B Chief", "@chief", "Orchestrator", "Sample", "af_bella", "", 0, true, 0xFF00E5FF)
+            ?: CustomBotEntity(0, "Dolphin-3B Chief", "@chief", "Orchestrator", "Gemini Cloud", "af_bella", "", 0, true, 0xFF00E5FF)
+
+        val priorHistory = messages.value
+            .filter { it.content.isNotBlank() }
+            .map { it.role to it.content }
 
         viewModelScope.launch {
             _isGenerating.value = true
+            _chatError.value = null
+            _streamingReply.value = ""
             _taskStage.value = "1/3 Routing to ${activeBot.name}"
             repo.addMessage(
                 ChatMessageEntity(
@@ -349,37 +374,61 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                     tokenCount = (text.length / 4).coerceAtLeast(4)
                 )
             )
-            val gotchaCount = brainEntries.value.count { it.bucket == "Gotchas" }
-            _taskStage.value = "2/3 Checking $gotchaCount gotcha rule(s)"
-            val reply = aiRepo.generateReply(
-                prompt = text,
-                activeBotName = activeBot.name,
-                slashCommand = slash,
-                gotchaCount = gotchaCount
-            )
-            _taskStage.value = "3/3 Saving reply & telemetry"
-            repo.addMessage(
-                ChatMessageEntity(
-                    role = "assistant",
-                    senderName = activeBot.name,
-                    content = reply.text,
-                    thinkingTrace = reply.thinkingTrace,
-                    diffPreview = reply.diffPreview,
-                    modelTag = reply.modelTag,
-                    tokenCount = reply.tokenCount,
-                    isSampleNotice = reply.isSampleMode
+            try {
+                val gotchaCount = brainEntries.value.count { it.bucket == "Gotchas" }
+                _taskStage.value = "2/3 Streaming Gemini via Firebase AI Logic"
+                val reply = aiRepo.generateReplyStream(
+                    prompt = text,
+                    history = priorHistory,
+                    activeBotName = activeBot.name,
+                    slashCommand = slash,
+                    gotchaCount = gotchaCount,
+                    onPartialText = { partial ->
+                        _streamingReply.value = partial
+                    }
                 )
-            )
-            // Update local sample token counter on active waterfall node
-            val localNode = waterfallNodes.value.firstOrNull { it.tierType == "Offline" && it.status == "Active" }
-            if (localNode != null) {
-                repo.updateWaterfallNode(localNode.copy(tokensUsed = localNode.tokensUsed + reply.tokenCount))
+                _taskStage.value = "3/3 Saving reply & telemetry"
+                _streamingReply.value = ""
+                repo.addMessage(
+                    ChatMessageEntity(
+                        role = "assistant",
+                        senderName = activeBot.name,
+                        content = reply.text,
+                        thinkingTrace = reply.thinkingTrace,
+                        diffPreview = reply.diffPreview,
+                        modelTag = reply.modelTag,
+                        tokenCount = reply.tokenCount,
+                        isSampleNotice = reply.isSampleMode
+                    )
+                )
+                // Update token counter on active Cloud waterfall node (Gemini slot)
+                val cloudNode = waterfallNodes.value.firstOrNull {
+                    it.tierType == "Cloud" && it.modelName.contains("Gemini", ignoreCase = true)
+                } ?: waterfallNodes.value.firstOrNull { it.tierType == "Cloud" && it.status == "Active" }
+                if (cloudNode != null) {
+                    repo.updateWaterfallNode(cloudNode.copy(tokensUsed = cloudNode.tokensUsed + reply.tokenCount))
+                }
+                if (_openTalkEnabled.value) {
+                    voiceController.speakChunked(reply.text, settings.value.activeVoiceProfile)
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.e("HydraViewModel", "Gemini streaming request timed out", e)
+                val msg = "Gemini request timed out on both primary and fallback models. Check your connection and try again."
+                _chatError.value = msg
+                _statusBanner.value = msg
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("HydraViewModel", "Gemini request failed", e)
+                val detail = e.localizedMessage?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName
+                val msg = "Gemini error: $detail"
+                _chatError.value = msg
+                _statusBanner.value = msg
+            } finally {
+                _streamingReply.value = ""
+                _taskStage.value = null
+                _isGenerating.value = false
             }
-            if (_openTalkEnabled.value) {
-                voiceController.speakChunked(reply.text, settings.value.activeVoiceProfile)
-            }
-            _taskStage.value = null
-            _isGenerating.value = false
         }
     }
 

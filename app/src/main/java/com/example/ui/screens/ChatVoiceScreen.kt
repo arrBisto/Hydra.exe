@@ -40,7 +40,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -89,6 +91,8 @@ import com.example.ui.theme.TextSecondary
 fun ChatVoiceScreen(
     messages: List<ChatMessageEntity>,
     isGenerating: Boolean,
+    streamingReply: String,
+    chatError: String?,
     taskStage: String?,
     isSpeaking: Boolean,
     openTalkEnabled: Boolean,
@@ -96,6 +100,7 @@ fun ChatVoiceScreen(
     isLiveAiConnected: Boolean,
     onHomeClick: () -> Unit,
     onSendPrompt: (String) -> Unit,
+    onDismissError: () -> Unit,
     onToggleOpenTalk: () -> Unit,
     onSpeakMessage: (String) -> Unit,
     onStopSpeaking: () -> Unit,
@@ -108,8 +113,9 @@ fun ChatVoiceScreen(
     var draft by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    val totalItems = messages.size + if (streamingReply.isNotBlank()) 1 else 0
+    LaunchedEffect(totalItems, streamingReply.length / 80) {
+        if (totalItems > 0) listState.animateScrollToItem(totalItems - 1)
     }
 
     val photoPicker = rememberLauncherForActivityResult(
@@ -220,6 +226,49 @@ fun ChatVoiceScreen(
             }
         }
 
+        if (!chatError.isNullOrBlank()) {
+            OledCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .testTag("chat_error_card"),
+                borderColor = StatusDanger.copy(alpha = 0.65f),
+                backgroundColor = Color(0xFF1A090C)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = "AI error",
+                        tint = StatusDanger,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = chatError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = onDismissError,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss error",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -233,6 +282,39 @@ fun ChatVoiceScreen(
                     message = msg,
                     onSpeak = { onSpeakMessage(msg.content) }
                 )
+            }
+            if (streamingReply.isNotBlank()) {
+                item(key = "streaming_assistant_bubble") {
+                    OledCard(
+                        modifier = Modifier
+                            .fillMaxWidth(0.98f)
+                            .testTag("chat_streaming_bubble"),
+                        borderColor = AccentCyan.copy(alpha = 0.55f),
+                        backgroundColor = OledSurface
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Gemini",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = AccentCyan
+                                )
+                                MonoBadge("LIVE", AccentEmerald)
+                            }
+                            Text(
+                                text = streamingReply,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextPrimary
+                            )
+                        }
+                    }
+                }
             }
         }
 
