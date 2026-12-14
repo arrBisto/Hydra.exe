@@ -121,15 +121,26 @@ fun FilamentAvatarStage(
     toneName: String,
     onLoadStarted: () -> Unit,
     onLoadFinished: (String?) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    fallbackStyle: String = "Portrait",
+    onFallbackStyleChanged: (String) -> Unit = {},
+    scanlinesEnabled: Boolean = true,
+    lipSyncIntensity: Float = 1.0f,
+    breathingEnabled: Boolean = true,
+    eyeGlowEnabled: Boolean = true,
+    showEqualizer: Boolean = true,
+    reduceMotion: Boolean = false
 ) {
     val context = LocalContext.current
     var zoomScale by remember { mutableFloatStateOf(1.0f) }
     var orbitYaw by remember { mutableFloatStateOf(0f) }
     var orbitPanY by remember { mutableFloatStateOf(0f) }
+    var fallbackZoom by remember { mutableFloatStateOf(1.0f) }
+    var fallbackPanX by remember { mutableFloatStateOf(0f) }
+    var fallbackPanY by remember { mutableFloatStateOf(0f) }
     var renderError by remember(modelUri) { mutableStateOf<String?>(null) }
     var modelReady by remember(modelUri) { mutableStateOf(false) }
-    var useFullBodyFallback by remember { mutableStateOf(false) }
+    val useFullBodyFallback = fallbackStyle.equals("Full Body", ignoreCase = true)
 
     val loadedBytesState = remember(modelUri) { mutableStateOf<ByteBuffer?>(null) }
 
@@ -169,11 +180,24 @@ fun FilamentAvatarStage(
                 )
             )
             .border(1.dp, if (isSpeaking) AccentMagenta.copy(alpha = 0.7f) else OledBorder, RoundedCornerShape(18.dp))
-            .pointerInput(Unit) {
+            .pointerInput(modelReady) {
                 detectTransformGestures { _, pan, zoom, _ ->
-                    zoomScale = (zoomScale * zoom).coerceIn(0.45f, 3.0f)
-                    orbitYaw += pan.x * 0.008f
-                    orbitPanY = (orbitPanY + pan.y * 0.002f).coerceIn(-1.2f, 1.2f)
+                    if (modelReady) {
+                        zoomScale = (zoomScale * zoom).coerceIn(0.45f, 3.0f)
+                        orbitYaw += pan.x * 0.008f
+                        orbitPanY = (orbitPanY + pan.y * 0.002f).coerceIn(-1.2f, 1.2f)
+                    } else {
+                        val nextZoom = (fallbackZoom * zoom).coerceIn(1.0f, 3.2f)
+                        fallbackZoom = nextZoom
+                        if (nextZoom > 1.02f) {
+                            val maxPan = (nextZoom - 1f) * 320f
+                            fallbackPanX = (fallbackPanX + pan.x).coerceIn(-maxPan, maxPan)
+                            fallbackPanY = (fallbackPanY + pan.y).coerceIn(-maxPan, maxPan)
+                        } else {
+                            fallbackPanX = 0f
+                            fallbackPanY = 0f
+                        }
+                    }
                 }
             }
     ) {
@@ -203,6 +227,15 @@ fun FilamentAvatarStage(
                     toneName = toneName,
                     label = "Loading $modelName...",
                     useFullBody = useFullBodyFallback,
+                    fallbackZoom = fallbackZoom,
+                    fallbackPanX = fallbackPanX,
+                    fallbackPanY = fallbackPanY,
+                    scanlinesEnabled = scanlinesEnabled,
+                    lipSyncIntensity = lipSyncIntensity,
+                    breathingEnabled = breathingEnabled,
+                    eyeGlowEnabled = eyeGlowEnabled,
+                    showEqualizer = showEqualizer,
+                    reduceMotion = reduceMotion,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -218,6 +251,15 @@ fun FilamentAvatarStage(
                     else -> "Preparing $modelName..."
                 },
                 useFullBody = useFullBodyFallback,
+                fallbackZoom = fallbackZoom,
+                fallbackPanX = fallbackPanX,
+                fallbackPanY = fallbackPanY,
+                scanlinesEnabled = scanlinesEnabled,
+                lipSyncIntensity = lipSyncIntensity,
+                breathingEnabled = breathingEnabled,
+                eyeGlowEnabled = eyeGlowEnabled,
+                showEqualizer = showEqualizer,
+                reduceMotion = reduceMotion,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -258,47 +300,82 @@ fun FilamentAvatarStage(
             )
         }
 
-        // Portrait / Full Body toggle chip when displaying the character hologram fallback
+        // Portrait / Full Body toggle + Reset View chip when displaying the character hologram fallback
         if (!modelReady) {
             val activeAccent = when {
                 isSpeaking -> AccentMagenta
                 isListening -> AccentEmerald
                 else -> AccentCyan
             }
-            Row(
+            Column(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(OledBlack.copy(alpha = 0.76f))
-                    .border(1.dp, activeAccent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                    .clickable(role = Role.Button) { useFullBodyFallback = !useFullBodyFallback }
-                    .testTag("avatar_fallback_view_toggle")
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(4.dp),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Text(
-                    text = "Portrait",
-                    fontFamily = JetBrainsMono,
-                    fontWeight = if (!useFullBodyFallback) FontWeight.Bold else FontWeight.Normal,
-                    fontSize = 9.sp,
-                    color = if (!useFullBodyFallback) activeAccent else TextSecondary.copy(alpha = 0.65f)
-                )
-                Text(
-                    text = "/",
-                    fontFamily = JetBrainsMono,
-                    fontSize = 9.sp,
-                    color = TextSecondary.copy(alpha = 0.4f)
-                )
-                Text(
-                    text = "Full Body",
-                    fontFamily = JetBrainsMono,
-                    fontWeight = if (useFullBodyFallback) FontWeight.Bold else FontWeight.Normal,
-                    fontSize = 9.sp,
-                    color = if (useFullBodyFallback) activeAccent else TextSecondary.copy(alpha = 0.65f)
-                )
+                Row(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(OledBlack.copy(alpha = 0.76f))
+                        .border(1.dp, activeAccent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        .clickable(role = Role.Button) {
+                            val next = if (useFullBodyFallback) "Portrait" else "Full Body"
+                            fallbackZoom = 1f
+                            fallbackPanX = 0f
+                            fallbackPanY = 0f
+                            onFallbackStyleChanged(next)
+                        }
+                        .testTag("avatar_fallback_view_toggle")
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Portrait",
+                        fontFamily = JetBrainsMono,
+                        fontWeight = if (!useFullBodyFallback) FontWeight.Bold else FontWeight.Normal,
+                        fontSize = 9.sp,
+                        color = if (!useFullBodyFallback) activeAccent else TextSecondary.copy(alpha = 0.65f)
+                    )
+                    Text(
+                        text = "/",
+                        fontFamily = JetBrainsMono,
+                        fontSize = 9.sp,
+                        color = TextSecondary.copy(alpha = 0.4f)
+                    )
+                    Text(
+                        text = "Full Body",
+                        fontFamily = JetBrainsMono,
+                        fontWeight = if (useFullBodyFallback) FontWeight.Bold else FontWeight.Normal,
+                        fontSize = 9.sp,
+                        color = if (useFullBodyFallback) activeAccent else TextSecondary.copy(alpha = 0.65f)
+                    )
+                }
+
+                if (fallbackZoom > 1.04f || abs(fallbackPanX) > 4f || abs(fallbackPanY) > 4f) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(OledBlack.copy(alpha = 0.78f))
+                            .border(1.dp, activeAccent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                fallbackZoom = 1f
+                                fallbackPanX = 0f
+                                fallbackPanY = 0f
+                            }
+                            .testTag("avatar_reset_view_chip")
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "Reset View",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 9.sp,
+                            color = activeAccent
+                        )
+                    }
+                }
             }
         }
 
@@ -684,24 +761,38 @@ private fun HologramAvatarCanvas(
     toneName: String,
     label: String,
     useFullBody: Boolean,
+    fallbackZoom: Float,
+    fallbackPanX: Float,
+    fallbackPanY: Float,
+    scanlinesEnabled: Boolean,
+    lipSyncIntensity: Float,
+    breathingEnabled: Boolean,
+    eyeGlowEnabled: Boolean,
+    showEqualizer: Boolean,
+    reduceMotion: Boolean,
     modifier: Modifier = Modifier
 ) {
     val rig = if (useFullBody) FULL_BODY_RIG else PORTRAIT_RIG
-    val inf = rememberInfiniteTransition(label = "holo_avatar")
-    val phase by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing), RepeatMode.Restart),
-        label = "holo_phase"
-    )
+    val phase = if (reduceMotion && !isSpeaking && !isListening) {
+        0f
+    } else {
+        val inf = rememberInfiniteTransition(label = "holo_avatar")
+        val animated by inf.animateFloat(
+            initialValue = 0f,
+            targetValue = (2f * PI).toFloat(),
+            animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing), RepeatMode.Restart),
+            label = "holo_phase"
+        )
+        animated
+    }
     val smoothSpeaking by animateFloatAsState(
         targetValue = if (isSpeaking) 1f else 0f,
-        animationSpec = tween(durationMillis = if (isSpeaking) 75 else 150),
+        animationSpec = tween(durationMillis = if (isSpeaking) 70 else 150),
         label = "holo_speak_gate"
     )
     val smoothLip by animateFloatAsState(
         targetValue = if (isSpeaking) lipLevel.coerceIn(0.08f, 1f) else 0f,
-        animationSpec = tween(durationMillis = 80),
+        animationSpec = tween(durationMillis = 75),
         label = "holo_lip_level"
     )
     val accent = when {
@@ -710,15 +801,21 @@ private fun HologramAvatarCanvas(
         else -> AccentCyan
     }
 
-    // Natural multi-harmonic syllable flutter driven by live TTS amplitude
+    // Cache Path instances across frames to avoid GC churn at 60/120 fps
+    val haloPath = remember { Path() }
+    val mouthPath = remember { Path() }
+    val upperLipLine = remember { Path() }
+    val lowerHighlight = remember { Path() }
+
+    // Natural multi-harmonic syllable flutter driven by live TTS/PCM RMS amplitude
     val syllableWave = (
         0.52f +
             0.30f * sin(phase * 7f) +
             0.18f * sin(phase * 13f + 0.8f)
         ).coerceIn(0.14f, 1f)
-    val mouthOpen = (smoothSpeaking * (0.28f + 0.72f * smoothLip) * (0.35f + 0.65f * syllableWave))
-        .coerceIn(0f, 1f)
-    val activeAmp = if (isSpeaking) mouthOpen else if (isListening) 0.16f + 0.08f * sin(phase * 4f) else 0.06f
+    val rawOpen = smoothSpeaking * (0.28f + 0.72f * smoothLip) * (0.35f + 0.65f * syllableWave)
+    val mouthOpen = (rawOpen * lipSyncIntensity.coerceIn(0.5f, 1.6f)).coerceIn(0f, 1.15f)
+    val activeAmp = if (isSpeaking) mouthOpen.coerceAtMost(1f) else if (isListening) 0.16f + 0.08f * sin(phase * 4f) else 0.06f
 
     Box(modifier = modifier) {
         // Holographic aura, scanlines, and pulsing ring behind the character
@@ -727,7 +824,6 @@ private fun HologramAvatarCanvas(
             val cy = if (useFullBody) size.height * 0.44f else size.height * 0.46f
             val auraRadius = size.minDimension * 0.46f
 
-            // Ambient radial glow synced to speaking/listening state
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
@@ -742,7 +838,6 @@ private fun HologramAvatarCanvas(
                 center = Offset(cx, cy)
             )
 
-            // Thin holographic perimeter ring
             drawCircle(
                 color = accent.copy(alpha = 0.14f + activeAmp * 0.18f),
                 radius = size.minDimension * (0.38f + activeAmp * 0.05f),
@@ -750,27 +845,27 @@ private fun HologramAvatarCanvas(
                 style = Stroke(width = 1.5.dp.toPx())
             )
 
-            // Subtle OLED-safe holographic scanlines
-            val step = 16.dp.toPx()
-            var y = 0f
-            while (y < size.height) {
-                drawLine(
-                    color = accent.copy(alpha = 0.038f),
-                    start = Offset(0f, y),
-                    end = Offset(size.width, y),
-                    strokeWidth = 1f
-                )
-                y += step
+            if (scanlinesEnabled) {
+                val step = 16.dp.toPx()
+                var y = 0f
+                while (y < size.height) {
+                    drawLine(
+                        color = accent.copy(alpha = 0.038f),
+                        start = Offset(0f, y),
+                        end = Offset(size.width, y),
+                        strokeWidth = 1f
+                    )
+                    y += step
+                }
             }
         }
 
-        // Exact ContentScale.Fit geometry box so mouth lip-sync & eye pulse stay pixel-locked
+        // Exact ContentScale.Fit geometry box so mouth lip-sync & eye pulse stay pixel-locked even when zoomed/panned
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val density = LocalDensity.current
             val containerW = constraints.maxWidth.toFloat()
             val containerH = constraints.maxHeight.toFloat()
 
-            // Leave slim headroom beneath top corner pills and cleanly anchor feet/bust near bottom
             val topPadPx = with(density) { 10.dp.toPx() }
             val availW = containerW
             val availH = (containerH - topPadPx).coerceAtLeast(1f)
@@ -786,10 +881,12 @@ private fun HologramAvatarCanvas(
                 drawH = drawW / rig.aspectRatio
             }
             val offsetX = (containerW - drawW) / 2f
-            val offsetY = topPadPx + (availH - drawH) // bottom-anchored silhouette
+            val offsetY = topPadPx + (availH - drawH)
 
-            val breathY = with(density) { (sin(phase * 1.4f) * 2.5f).dp.toPx() }
-            val speakScale = 1f + mouthOpen * 0.014f + sin(phase * 1.4f) * 0.004f
+            val breathEnabled = breathingEnabled && !reduceMotion
+            val breathY = if (breathEnabled) with(density) { (sin(phase * 1.4f) * 2.5f).dp.toPx() } else 0f
+            val speakPulse = if (reduceMotion) 0f else mouthOpen.coerceAtMost(1f) * 0.014f + (if (breathEnabled) sin(phase * 1.4f) * 0.004f else 0f)
+            val totalScale = (1f + speakPulse) * fallbackZoom
 
             val drawWDp = with(density) { drawW.toDp() }
             val drawHDp = with(density) { drawH.toDp() }
@@ -800,10 +897,11 @@ private fun HologramAvatarCanvas(
                     .width(drawWDp)
                     .height(drawHDp)
                     .graphicsLayer {
-                        translationY = breathY
-                        scaleX = speakScale
-                        scaleY = speakScale
-                        transformOrigin = TransformOrigin(0.5f, 1.0f)
+                        translationX = fallbackPanX
+                        translationY = breathY + fallbackPanY
+                        scaleX = totalScale
+                        scaleY = totalScale
+                        transformOrigin = TransformOrigin(0.5f, if (fallbackZoom > 1.05f) 0.45f else 1.0f)
                     }
             ) {
                 Image(
@@ -815,70 +913,66 @@ private fun HologramAvatarCanvas(
 
                 // Pixel-locked live TTS lip-sync mouth & subtle emerald eye pulse
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    // 1. Subtle glowing emerald eye shimmer
-                    val eyeCenter = Offset(size.width * rig.eyeCenterX, size.height * rig.eyeCenterY)
-                    val eyeR = size.width * rig.eyeRadiusNorm
-                    val eyeAlpha = 0.09f +
-                        0.05f * sin(phase * 2.2f) +
-                        (if (isSpeaking || isListening) 0.14f else 0f) +
-                        mouthOpen * 0.12f
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                AccentEmerald.copy(alpha = eyeAlpha.coerceIn(0f, 0.42f)),
-                                AccentEmerald.copy(alpha = (eyeAlpha * 0.35f).coerceIn(0f, 0.16f)),
-                                Color.Transparent
+                    if (eyeGlowEnabled) {
+                        val eyeCenter = Offset(size.width * rig.eyeCenterX, size.height * rig.eyeCenterY)
+                        val eyeR = size.width * rig.eyeRadiusNorm
+                        val eyeAlpha = 0.09f +
+                            0.05f * sin(phase * 2.2f) +
+                            (if (isSpeaking || isListening) 0.14f else 0f) +
+                            mouthOpen.coerceAtMost(1f) * 0.12f
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    AccentEmerald.copy(alpha = eyeAlpha.coerceIn(0f, 0.42f)),
+                                    AccentEmerald.copy(alpha = (eyeAlpha * 0.35f).coerceIn(0f, 0.16f)),
+                                    Color.Transparent
+                                ),
+                                center = eyeCenter,
+                                radius = eyeR
                             ),
-                            center = eyeCenter,
-                            radius = eyeR
-                        ),
-                        radius = eyeR,
-                        center = eyeCenter
-                    )
+                            radius = eyeR,
+                            center = eyeCenter
+                        )
+                    }
 
-                    // 2. Live TTS lip-sync mouth aperture (completely invisible when silent)
                     if (mouthOpen > 0.015f) {
+                        val clampedOpen = mouthOpen.coerceAtMost(1.12f)
                         val mouthCenter = Offset(size.width * rig.mouthCenterX, size.height * rig.mouthCenterY)
-                        val mWidth = size.width * rig.mouthWidthNorm * (0.94f + mouthOpen * 0.10f)
-                        val mHeight = (size.width * rig.mouthWidthNorm * (0.14f + mouthOpen * 0.56f))
+                        val mWidth = size.width * rig.mouthWidthNorm * (0.94f + clampedOpen * 0.10f)
+                        val mHeight = (size.width * rig.mouthWidthNorm * (0.14f + clampedOpen * 0.56f))
                             .coerceAtLeast(1.6f)
                         val halfW = mWidth / 2f
                         val halfH = mHeight / 2f
-                        val alpha = (mouthOpen * 1.9f).coerceIn(0f, 0.96f)
+                        val alpha = (clampedOpen * 1.9f).coerceIn(0f, 0.96f)
 
                         rotate(degrees = rig.mouthAngleDeg, pivot = mouthCenter) {
                             val cx = mouthCenter.x
                             val cy = mouthCenter.y
 
-                            // Soft feathered blend around the parted lips
-                            val haloPath = Path().apply {
-                                moveTo(cx - halfW * 1.08f, cy - halfH * 0.15f)
-                                quadraticTo(cx, cy - halfH * 0.72f, cx + halfW * 1.08f, cy - halfH * 0.18f)
-                                cubicTo(
-                                    cx + halfW * 0.75f, cy + halfH * 1.25f,
-                                    cx - halfW * 0.75f, cy + halfH * 1.25f,
-                                    cx - halfW * 1.08f, cy - halfH * 0.15f
-                                )
-                                close()
-                            }
+                            haloPath.reset()
+                            haloPath.moveTo(cx - halfW * 1.08f, cy - halfH * 0.15f)
+                            haloPath.quadraticTo(cx, cy - halfH * 0.72f, cx + halfW * 1.08f, cy - halfH * 0.18f)
+                            haloPath.cubicTo(
+                                cx + halfW * 0.75f, cy + halfH * 1.25f,
+                                cx - halfW * 0.75f, cy + halfH * 1.25f,
+                                cx - halfW * 1.08f, cy - halfH * 0.15f
+                            )
+                            haloPath.close()
                             drawPath(
                                 path = haloPath,
                                 color = Color(0xFFB38686).copy(alpha = alpha * 0.42f)
                             )
 
-                            // Natural anime open-mouth contour
-                            val mouthPath = Path().apply {
-                                moveTo(cx - halfW, cy - halfH * 0.16f)
-                                quadraticTo(cx, cy - halfH * 0.48f, cx + halfW, cy - halfH * 0.16f)
-                                cubicTo(
-                                    cx + halfW * 0.80f, cy + halfH * 1.08f,
-                                    cx - halfW * 0.80f, cy + halfH * 1.08f,
-                                    cx - halfW, cy - halfH * 0.16f
-                                )
-                                close()
-                            }
+                            mouthPath.reset()
+                            mouthPath.moveTo(cx - halfW, cy - halfH * 0.16f)
+                            mouthPath.quadraticTo(cx, cy - halfH * 0.48f, cx + halfW, cy - halfH * 0.16f)
+                            mouthPath.cubicTo(
+                                cx + halfW * 0.80f, cy + halfH * 1.08f,
+                                cx - halfW * 0.80f, cy + halfH * 1.08f,
+                                cx - halfW, cy - halfH * 0.16f
+                            )
+                            mouthPath.close()
 
-                            // Dark-rose interior mouth cavity
                             drawPath(
                                 path = mouthPath,
                                 brush = Brush.verticalGradient(
@@ -892,15 +986,12 @@ private fun HologramAvatarCanvas(
                                 )
                             )
 
-                            // Clipped upper teeth band + warm tongue arc
                             clipPath(mouthPath) {
-                                // Subtle warm-ivory upper teeth strip
                                 drawRect(
                                     color = Color(0xFFF6ECEC).copy(alpha = alpha * 0.88f),
                                     topLeft = Offset(cx - halfW * 0.85f, cy - halfH * 0.48f),
                                     size = Size(mWidth * 0.85f, mHeight * 0.28f)
                                 )
-                                // Soft tongue highlight inside lower cavity
                                 drawOval(
                                     brush = Brush.verticalGradient(
                                         colors = listOf(
@@ -915,22 +1006,18 @@ private fun HologramAvatarCanvas(
                                 )
                             }
 
-                            // Crisp upper lip shadow line matching illustrated linework
-                            val upperLipLine = Path().apply {
-                                moveTo(cx - halfW * 1.02f, cy - halfH * 0.18f)
-                                quadraticTo(cx, cy - halfH * 0.48f, cx + halfW * 1.02f, cy - halfH * 0.18f)
-                            }
+                            upperLipLine.reset()
+                            upperLipLine.moveTo(cx - halfW * 1.02f, cy - halfH * 0.18f)
+                            upperLipLine.quadraticTo(cx, cy - halfH * 0.48f, cx + halfW * 1.02f, cy - halfH * 0.18f)
                             drawPath(
                                 path = upperLipLine,
                                 color = Color(0xFF2B1218).copy(alpha = alpha * 0.82f),
                                 style = Stroke(width = (mWidth * 0.032f).coerceIn(0.8f, 2.6f))
                             )
 
-                            // Subtle glossy pink lower-lip highlight
-                            val lowerHighlight = Path().apply {
-                                moveTo(cx - halfW * 0.56f, cy + halfH * 0.96f)
-                                quadraticTo(cx, cy + halfH * 1.24f, cx + halfW * 0.56f, cy + halfH * 0.96f)
-                            }
+                            lowerHighlight.reset()
+                            lowerHighlight.moveTo(cx - halfW * 0.56f, cy + halfH * 0.96f)
+                            lowerHighlight.quadraticTo(cx, cy + halfH * 1.24f, cx + halfW * 0.56f, cy + halfH * 0.96f)
                             drawPath(
                                 path = lowerHighlight,
                                 color = Color(0xFFE8A4AE).copy(alpha = alpha * 0.55f),
@@ -942,7 +1029,7 @@ private fun HologramAvatarCanvas(
             }
         }
 
-        // Bottom dark scrim for clean equalizer & label legibility over the dress
+        // Bottom dark scrim for clean equalizer & label legibility
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -960,33 +1047,34 @@ private fun HologramAvatarCanvas(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // Compact reactive voice equalizer strip
-            Canvas(
-                modifier = Modifier
-                    .width(164.dp)
-                    .height(22.dp)
-            ) {
-                val barCount = 13
-                val barW = 3.dp.toPx()
-                val spacing = size.width / barCount
-                val midY = size.height / 2f
-                for (i in 0 until barCount) {
-                    val centerWeight = 1f - (abs(i - barCount / 2f) / (barCount / 2f))
-                    val wave = if (isSpeaking || isListening) {
-                        (0.28f + 0.72f * abs(sin(phase * 5f + i * 0.7f))) *
-                            centerWeight *
-                            (0.45f + 0.55f * lipLevel.coerceAtLeast(0.42f))
-                    } else {
-                        0.16f * centerWeight
+            if (showEqualizer) {
+                Canvas(
+                    modifier = Modifier
+                        .width(164.dp)
+                        .height(22.dp)
+                ) {
+                    val barCount = 13
+                    val barW = 3.dp.toPx()
+                    val spacing = size.width / barCount
+                    val midY = size.height / 2f
+                    for (i in 0 until barCount) {
+                        val centerWeight = 1f - (abs(i - barCount / 2f) / (barCount / 2f))
+                        val wave = if (isSpeaking || isListening) {
+                            (0.28f + 0.72f * abs(sin(phase * 5f + i * 0.7f))) *
+                                centerWeight *
+                                (0.45f + 0.55f * lipLevel.coerceAtLeast(0.42f))
+                        } else {
+                            0.16f * centerWeight
+                        }
+                        val h = (3.dp.toPx() + wave * (size.height - 3.dp.toPx())).coerceAtMost(size.height)
+                        val x = spacing * i + (spacing - barW) / 2f
+                        drawRoundRect(
+                            color = accent.copy(alpha = if (isSpeaking || isListening) 0.88f else 0.45f),
+                            topLeft = Offset(x, midY - h / 2f),
+                            size = Size(barW, h),
+                            cornerRadius = CornerRadius(4f, 4f)
+                        )
                     }
-                    val h = (3.dp.toPx() + wave * (size.height - 3.dp.toPx())).coerceAtMost(size.height)
-                    val x = spacing * i + (spacing - barW) / 2f
-                    drawRoundRect(
-                        color = accent.copy(alpha = if (isSpeaking || isListening) 0.88f else 0.45f),
-                        topLeft = Offset(x, midY - h / 2f),
-                        size = Size(barW, h),
-                        cornerRadius = CornerRadius(4f, 4f)
-                    )
                 }
             }
 

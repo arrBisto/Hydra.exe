@@ -1,9 +1,9 @@
 package com.example.core
 
 import android.graphics.Bitmap
+import android.os.SystemClock
 import android.util.Log
 import com.google.firebase.Firebase
-import java.util.Locale
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
@@ -19,6 +19,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
+import java.util.Locale
 
 private const val TAG = "FirebaseAiRepo"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
@@ -26,6 +27,7 @@ private const val FALLBACK_TIMEOUT_MS = 35_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val HISTORY_CODE_BLOCK_REGEX = Regex("```[a-zA-Z0-9_+-]*\\s*[\\s\\S]*?```")
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
     "overloaded",
@@ -65,11 +67,6 @@ data class PendingChatAttachment(
         }
 }
 
-/**
- * Pluggable AI gateway interface.
- * Currently backed by [FirebaseAiRepository] for the Gemini cloud slot;
- * offline llama.cpp (.gguf) and other cloud providers can implement this same interface later.
- */
 interface AiRepository {
     val isLiveModelConnected: Boolean
     suspend fun generateReplyStream(
@@ -83,6 +80,10 @@ interface AiRepository {
         soulTone: SoulToneState = SoulToneState(),
         reasoningMode: String = "Deep Think",
         attachment: PendingChatAttachment? = null,
+        historyLimit: Int = 10,
+        trimHistoryCodeBlocks: Boolean = true,
+        streamThrottleMs: Int = 50,
+        allowFailover: Boolean = true,
         onPartialText: (String) -> Unit
     ): AiResponse
 }
@@ -145,6 +146,7 @@ class FirebaseAiRepository : AiRepository {
 
     private suspend fun <T> runWithFallback(
         reasoningMode: String,
+        allowFailover: Boolean,
         block: suspend (model: GenerativeModel, modelLabel: String) -> T
     ): T {
         val (primary, primaryLabel, fallback, fallbackLabel) = when (reasoningMode) {
@@ -158,11 +160,12 @@ class FirebaseAiRepository : AiRepository {
             }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
+            if (!allowFailover) throw e
             Log.w(TAG, "Primary model $primaryLabel timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
+            if (!allowFailover || !isTransientAiFailure(e)) {
                 throw e
             }
             Log.w(TAG, "Primary model $primaryLabel hit transient error; failing over to $fallbackLabel", e)
@@ -185,10 +188,20 @@ class FirebaseAiRepository : AiRepository {
         soulTone: SoulToneState,
         reasoningMode: String,
         attachment: PendingChatAttachment?,
+        historyLimit: Int,
+        trimHistoryCodeBlocks: Boolean,
+        streamThrottleMs: Int,
+        allowFailover: Boolean,
         onPartialText: (String) -> Unit
     ): AiResponse {
-        val chatHistory = history.takeLast(12).map { (role, text) ->
-            content(if (role == "user") "user" else "model") { text(text) }
+        val windowed = history.takeLast(historyLimit.coerceIn(2, 24))
+        val chatHistory = windowed.mapIndexed { idx, (role, text) ->
+            val sanitized = if (trimHistoryCodeBlocks && idx < windowed.size - 2 && text.length > 420) {
+                text.replace(HISTORY_CODE_BLOCK_REGEX, "[code block omitted for brevity]")
+            } else {
+                text
+            }
+            content(if (role == "user") "user" else "model") { text(sanitized) }
         }
 
         val enrichedPrompt = buildString {
@@ -229,8 +242,9 @@ class FirebaseAiRepository : AiRepository {
 
         var usedModelLabel = if (reasoningMode == "Fast") "gemini-3.5-flash-lite (Fast)" else "gemini-4-hydrogen ($reasoningMode)"
         var usedFailover = false
+        var realTokens: Int? = null
 
-        val fullText = runWithFallback(reasoningMode) { model, label ->
+        val fullText = runWithFallback(reasoningMode, allowFailover) { model, label ->
             usedModelLabel = label
             if (label.contains("Fallback", ignoreCase = true) ||
                 (reasoningMode == "Fast" && label.contains("Low", ignoreCase = true))
@@ -239,12 +253,24 @@ class FirebaseAiRepository : AiRepository {
             }
             val chat = model.startChat(history = chatHistory)
             val accumulated = StringBuilder()
+            var lastEmitMs = 0L
             chat.sendMessageStream(userContent).collect { chunk ->
+                val metaTokens = chunk.usageMetadata?.totalTokenCount
+                if (metaTokens != null && metaTokens > 0) {
+                    realTokens = metaTokens
+                }
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
                     accumulated.append(delta)
-                    onPartialText(accumulated.toString())
+                    val now = SystemClock.uptimeMillis()
+                    if (streamThrottleMs <= 0 || now - lastEmitMs >= streamThrottleMs) {
+                        lastEmitMs = now
+                        onPartialText(accumulated.toString())
+                    }
                 }
+            }
+            if (accumulated.isNotEmpty()) {
+                onPartialText(accumulated.toString())
             }
             accumulated.toString()
         }
@@ -253,10 +279,12 @@ class FirebaseAiRepository : AiRepository {
             throw IllegalStateException("Gemini returned an empty response.")
         }
 
+        val tokenCount = realTokens ?: ((enrichedPrompt.length + fullText.length) / 4).coerceAtLeast(8)
         val trace = buildString {
             appendLine("Provider: Firebase AI Logic (App Check verified)")
             appendLine("Reasoning Mode: $reasoningMode")
             appendLine("Model: $usedModelLabel${if (usedFailover) " (automatic failover)" else ""}")
+            appendLine("Tokens: $tokenCount${if (realTokens != null) " (exact)" else " (estimated)"}")
             appendLine("Bot Route: $activeBotName")
             appendLine("Soul Tone: ${soulTone.presetName}")
             appendLine("Gotchas Checked: $gotchaCount rule(s)")
@@ -271,14 +299,12 @@ class FirebaseAiRepository : AiRepository {
             }
         }.trim()
 
-        val estimatedTokens = ((enrichedPrompt.length + fullText.length) / 4).coerceAtLeast(8)
-
         return AiResponse(
             text = fullText,
             thinkingTrace = trace,
             diffPreview = extractUnifiedDiffBlock(fullText),
             modelTag = usedModelLabel,
-            tokenCount = estimatedTokens,
+            tokenCount = tokenCount,
             isSampleMode = false
         )
     }

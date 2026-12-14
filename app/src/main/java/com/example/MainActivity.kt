@@ -121,6 +121,8 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
     val loopBreakerState by vm.loopBreakerState.collectAsStateWithLifecycle()
     val isImportingToolRag by vm.isImportingToolRag.collectAsStateWithLifecycle()
     val lipLevel by vm.lipLevel.collectAsStateWithLifecycle()
+    val availableVoices by vm.availableVoices.collectAsStateWithLifecycle()
+    val activeTtsLabel by vm.activeTtsLabel.collectAsStateWithLifecycle()
     val promptQueue by vm.promptQueue.collectAsStateWithLifecycle()
     val pendingActionRequest by vm.pendingActionRequest.collectAsStateWithLifecycle()
     val udsStatus by vm.udsStatus.collectAsStateWithLifecycle()
@@ -271,6 +273,7 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         lastReplyText = streamingReply.ifBlank {
                             messages.lastOrNull { it.role != "user" }?.content.orEmpty()
                         },
+                        chatError = chatError,
                         isGenerating = isGenerating,
                         isSpeaking = isSpeaking,
                         isListening = isListening,
@@ -278,6 +281,8 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         lipLevel = lipLevel,
                         toneName = soulTone.presetName,
                         voiceProfile = settings.activeVoiceProfile,
+                        activeTtsLabel = activeTtsLabel,
+                        settings = settings,
                         onHomeClick = vm::returnHome,
                         onScanAvatarFolder = vm::scanAvatarFolder,
                         onPickSingleAvatar = vm::pickSingleAvatar,
@@ -286,13 +291,16 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         onAvatarLoadFinished = vm::onAvatarLoadFinished,
                         onDismissCrashNotice = vm::dismissAvatarCrashNotice,
                         onSendAvatarPrompt = vm::sendAvatarVoicePrompt,
+                        onRetryLast = vm::retryLastAvatarPrompt,
                         onStartVoiceInput = { vm.startVoiceInput(vm::sendAvatarVoicePrompt) },
                         onStopVoiceInput = vm::stopVoiceInput,
                         onStopSpeaking = vm::stopSpeaking,
                         onSpeakLastReply = {
                             messages.lastOrNull { it.role != "user" }?.content?.let(vm::speakMessage)
                         },
-                        onCycleTone = vm::cycleSoulTone
+                        onCycleTone = vm::cycleSoulTone,
+                        onCycleReasoningMode = vm::cycleReasoningMode,
+                        onUpdateSettings = vm.prefs::update
                     )
 
                     HydraWorkspace.PROJECTS -> ProjectsScreen(
@@ -412,7 +420,11 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         onProbeBrainUds = vm::probeBrainUds,
                         providerStatuses = providerStatuses,
                         isCheckingKeys = isCheckingKeys,
-                        onCheckVaultKeys = vm::checkVaultKeys
+                        onCheckVaultKeys = vm::checkVaultKeys,
+                        availableVoices = availableVoices,
+                        activeTtsLabel = activeTtsLabel,
+                        onPreviewVoice = vm::previewVoice,
+                        onResetDefaults = vm::resetSettingsToDefaults
                     )
                     }
                 }

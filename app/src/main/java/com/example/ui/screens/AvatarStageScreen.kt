@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Icon
@@ -57,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.example.core.HydraSettings
 import com.example.core.ScannedAvatar
 import com.example.ui.components.FilamentAvatarStage
 import com.example.ui.components.MonoBadge
@@ -82,6 +84,7 @@ fun AvatarStageScreen(
     selectedAvatarName: String,
     crashNotice: String?,
     lastReplyText: String,
+    chatError: String?,
     isGenerating: Boolean,
     isSpeaking: Boolean,
     isListening: Boolean,
@@ -89,6 +92,8 @@ fun AvatarStageScreen(
     lipLevel: Float,
     toneName: String,
     voiceProfile: String,
+    activeTtsLabel: String = "Device Neural",
+    settings: HydraSettings = HydraSettings(),
     onHomeClick: () -> Unit,
     onScanAvatarFolder: (Uri) -> Unit,
     onPickSingleAvatar: (Uri) -> Unit,
@@ -97,11 +102,14 @@ fun AvatarStageScreen(
     onAvatarLoadFinished: (String?) -> Unit,
     onDismissCrashNotice: () -> Unit,
     onSendAvatarPrompt: (String) -> Unit,
+    onRetryLast: () -> Unit = {},
     onStartVoiceInput: () -> Unit,
     onStopVoiceInput: () -> Unit,
     onStopSpeaking: () -> Unit,
     onSpeakLastReply: () -> Unit,
-    onCycleTone: () -> Unit
+    onCycleTone: () -> Unit,
+    onCycleReasoningMode: () -> Unit = {},
+    onUpdateSettings: ((HydraSettings) -> HydraSettings) -> Unit = {}
 ) {
     BackHandler(onBack = onHomeClick)
 
@@ -133,7 +141,7 @@ fun AvatarStageScreen(
     ) {
         WorkspaceTopBar(
             title = "Avatar Stage",
-            subtitle = "Voice: $voiceProfile • $folderLabel",
+            subtitle = "$activeTtsLabel • $folderLabel",
             accent = AccentMagenta,
             onHomeClick = onHomeClick,
             trailing = {
@@ -178,7 +186,7 @@ fun AvatarStageScreen(
             }
         }
 
-        // Model selector chips row
+        // Quick tone, speed, hands-free & model selector chips row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -197,6 +205,36 @@ fun AvatarStageScreen(
                     .testTag("avatar_tone_chip")
             ) {
                 Text("Tone: $toneName", fontFamily = JetBrainsMono, fontSize = 10.sp, color = AccentEmerald)
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(AccentCyan.copy(alpha = 0.14f))
+                    .border(1.dp, AccentCyan.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                    .clickable(onClick = onCycleReasoningMode)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("avatar_mode_chip")
+            ) {
+                Text("Mode: ${settings.reasoningMode}", fontFamily = JetBrainsMono, fontSize = 10.sp, color = AccentCyan)
+            }
+
+            val handsFreeOn = settings.autoResumeListening
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (handsFreeOn) AccentMagenta.copy(alpha = 0.22f) else OledSurface)
+                    .border(1.dp, if (handsFreeOn) AccentMagenta else OledBorder, RoundedCornerShape(8.dp))
+                    .clickable { onUpdateSettings { it.copy(autoResumeListening = !it.autoResumeListening) } }
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("avatar_handsfree_chip")
+            ) {
+                Text(
+                    if (handsFreeOn) "Hands-Free: ON" else "Hands-Free: OFF",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 10.sp,
+                    color = if (handsFreeOn) AccentMagenta else TextSecondary
+                )
             }
 
             if (avatars.isEmpty()) {
@@ -243,20 +281,36 @@ fun AvatarStageScreen(
             toneName = toneName,
             onLoadStarted = onAvatarLoadStarted,
             onLoadFinished = onAvatarLoadFinished,
+            fallbackStyle = settings.avatarFallbackStyle,
+            onFallbackStyleChanged = { style -> onUpdateSettings { it.copy(avatarFallbackStyle = style) } },
+            scanlinesEnabled = settings.avatarScanlinesEnabled,
+            lipSyncIntensity = settings.avatarLipSyncIntensity,
+            breathingEnabled = settings.avatarBreathingEnabled,
+            eyeGlowEnabled = settings.avatarEyeGlowEnabled,
+            showEqualizer = settings.avatarShowEqualizer,
+            reduceMotion = settings.reduceMotionEnabled,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 4.dp)
         )
 
-        // Live Subtitle Card
+        // Live Subtitle Card with Retry & Replay actions
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 6.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(OledSurface)
-                .border(1.dp, if (isSpeaking) AccentMagenta.copy(alpha = 0.55f) else OledBorder, RoundedCornerShape(12.dp))
+                .border(
+                    1.dp,
+                    when {
+                        !chatError.isNullOrBlank() -> StatusDanger.copy(alpha = 0.65f)
+                        isSpeaking -> AccentMagenta.copy(alpha = 0.55f)
+                        else -> OledBorder
+                    },
+                    RoundedCornerShape(12.dp)
+                )
                 .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -267,18 +321,31 @@ fun AvatarStageScreen(
             ) {
                 MonoBadge(
                     text = when {
+                        !chatError.isNullOrBlank() -> "RETRY AVAILABLE"
                         isListening -> "HEARING YOU"
                         isGenerating -> "THINKING"
                         isSpeaking -> "SPEAKING"
-                        else -> "READY TO TALK"
+                        else -> "READY • $voiceProfile"
                     },
                     accent = when {
+                        !chatError.isNullOrBlank() -> StatusDanger
                         isListening -> AccentEmerald
                         isSpeaking -> AccentMagenta
                         else -> AccentCyan
                     }
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (!chatError.isNullOrBlank() && !isGenerating) {
+                        Icon(
+                            Icons.Rounded.Refresh,
+                            contentDescription = "Retry last message",
+                            tint = StatusWarning,
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clickable(onClick = onRetryLast)
+                                .testTag("avatar_retry_button")
+                        )
+                    }
                     if (isSpeaking) {
                         Icon(
                             Icons.Rounded.Stop,
@@ -302,12 +369,14 @@ fun AvatarStageScreen(
             }
             Text(
                 text = when {
+                    !chatError.isNullOrBlank() -> chatError
                     isListening && partialTranscript.isNotBlank() -> "\"$partialTranscript\""
                     lastReplyText.isNotBlank() -> lastReplyText
-                    else -> "Tap the mic or type below to talk to your model. Replies speak back automatically with live lip-sync."
+                    else -> "Tap the mic or type below to talk to your model. Pinch the hologram to zoom in on details."
                 },
                 style = MaterialTheme.typography.bodySmall,
-                color = TextPrimary,
+                fontSize = (12f * settings.chatFontScale).sp,
+                color = if (!chatError.isNullOrBlank()) StatusWarning else TextPrimary,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis
             )
@@ -325,7 +394,6 @@ fun AvatarStageScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Big tactile Push-to-Talk mic orb
             Box(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()

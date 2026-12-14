@@ -36,6 +36,7 @@ import com.example.core.EncryptedVaultStore
 import com.example.core.FirebaseAiRepository
 import com.example.core.HydraPreferences
 import com.example.core.HydraSettings
+import com.example.core.InstalledVoiceOption
 import com.example.core.KaliProfile
 import com.example.core.KaliRootfsManager
 import com.example.core.KaliWizardPhase
@@ -45,6 +46,7 @@ import com.example.core.LoopBreaker
 import com.example.core.LoopBreakerState
 import com.example.core.MultiProviderCloudClient
 import com.example.core.NativeLibStatus
+import com.example.core.NeuralTtsClient
 import com.example.core.PendingBrainAction
 import com.example.core.PendingChatAttachment
 import com.example.core.ProviderKeyStatus
@@ -59,6 +61,7 @@ import com.example.core.SecretLeakScanner
 import com.example.core.SkillPlaybooks
 import com.example.core.SoulToneState
 import com.example.core.ToolRagImporter
+import com.example.core.TtsHumanizer
 import com.example.core.VoiceController
 import com.example.data.HydraRepository
 import com.example.data.db.AssetItemEntity
@@ -113,8 +116,9 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
     private val aiLoopBreaker = LoopBreaker(maxAttempts = 3)
     private var wakeLock: PowerManager.WakeLock? = null
     private var activeStreamJob: Job? = null
+    private val neuralTtsProbe by lazy { NeuralTtsClient(vaultStore) }
     val prefs = HydraPreferences(application)
-    val voiceController = VoiceController(application)
+    val voiceController = VoiceController(application, vaultStore)
 
     val settings: StateFlow<HydraSettings> = prefs.settings
     val isSpeaking: StateFlow<Boolean> = voiceController.isSpeaking
@@ -123,6 +127,8 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
     val soundLevel: StateFlow<Float> = voiceController.soundLevel
     val lipLevel: StateFlow<Float> = voiceController.lipLevel
     val voiceError: StateFlow<String?> = voiceController.voiceError
+    val availableVoices: StateFlow<List<InstalledVoiceOption>> = voiceController.availableVoices
+    val activeTtsLabel: StateFlow<String> = voiceController.activeTtsLabel
 
     val messages: StateFlow<List<ChatMessageEntity>> = repo.messages
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -280,10 +286,31 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
             _avatarCrashNotice.value = "Crash guard skipped '$badName' because the last load did not finish cleanly. Pick another rig or tap to dismiss."
         }
         udsClient.configuredSocketName = prefs.settings.value.udsSocketName
-        // Tie optional CPU partial wake lock strictly to Settings toggle
+        // Hands-free Open Talk: auto-resume listening once reply speech finishes
+        voiceController.setOnSpeechBatchFinished {
+            val s = settings.value
+            val inVoiceContext = _activeWorkspace.value == HydraWorkspace.AVATAR || _openTalkEnabled.value
+            if (s.autoResumeListening && inVoiceContext && !_isGenerating.value && !isListening.value) {
+                viewModelScope.launch {
+                    delay(450L)
+                    if (settings.value.autoResumeListening && !isSpeaking.value && !_isGenerating.value && !isListening.value) {
+                        val callback: ((String) -> Unit)? = if (_activeWorkspace.value == HydraWorkspace.AVATAR) {
+                            ::sendAvatarVoicePrompt
+                        } else {
+                            null
+                        }
+                        startVoiceInput(callback)
+                    }
+                }
+            }
+        }
+        // Tie optional CPU partial wake lock strictly to Settings toggle & invalidate UDS cache on rename
         viewModelScope.launch {
             settings.collect { s ->
-                udsClient.configuredSocketName = s.udsSocketName
+                if (udsClient.configuredSocketName != s.udsSocketName) {
+                    udsClient.configuredSocketName = s.udsSocketName
+                    udsClient.invalidateCache()
+                }
                 syncWakeLock(s.keepAwakeEnabled)
             }
         }
@@ -515,7 +542,7 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
                 if (forceSpeakReply || _openTalkEnabled.value) {
-                    voiceController.speakChunked(body, settings.value.activeVoiceProfile, _soulTone.value)
+                    voiceController.speakWithSettings(body, settings.value, _soulTone.value)
                 }
             }
             return
@@ -557,6 +584,31 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                 val tone = _soulTone.value
                 val requestedProvider = CloudProvider.fromDisplayName(currentSettings.selectedCloudProvider)
 
+                val shouldSpeakReply = forceSpeakReply || _openTalkEnabled.value
+                val useNeuralCloudTts = neuralTtsProbe.resolveEngine(currentSettings.ttsEngineMode) != null
+                val useLiveStreamTts = shouldSpeakReply && currentSettings.ttsStreamingEnabled && !useNeuralCloudTts
+                var ttsConsumedLen = 0
+                var ttsSpokeAnyChunk = false
+
+                fun feedLiveTts(partial: String, flushAll: Boolean) {
+                    if (!useLiveStreamTts) return
+                    if (partial.length < ttsConsumedLen) return
+                    val fresh = partial.substring(ttsConsumedLen)
+                    val (sentences, remainder) = TtsHumanizer.extractSpeakableSentences(fresh, flushAll)
+                    if (sentences.isNotEmpty()) {
+                        ttsConsumedLen = partial.length - remainder.length
+                        sentences.forEach { sentence ->
+                            voiceController.speakStreamingSentence(
+                                sentence = sentence,
+                                settings = currentSettings,
+                                tone = tone,
+                                isFirst = !ttsSpokeAnyChunk
+                            )
+                            ttsSpokeAnyChunk = true
+                        }
+                    }
+                }
+
                 val reply = if (requestedProvider != CloudProvider.GEMINI_FIREBASE && attachment == null) {
                     _taskStage.value = "2/3 Streaming ${requestedProvider.displayName} (Vault HTTPS)"
                     val sysPrompt = buildString {
@@ -569,11 +621,17 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     multiCloudClient.streamReply(
                         requestedProvider = requestedProvider,
-                        allowOpenRouterFallback = currentSettings.openRouterFailoverEnabled,
+                        allowOpenRouterFallback = currentSettings.openRouterFailoverEnabled && currentSettings.autoFailoverOnRateLimit,
                         prompt = text,
                         history = priorHistory,
                         systemPrompt = sysPrompt,
-                        onPartialText = { partial -> _streamingReply.value = partial }
+                        historyLimit = currentSettings.historyMessageLimit,
+                        trimCodeBlocks = currentSettings.trimHistoryCodeBlocks,
+                        streamThrottleMs = currentSettings.streamThrottleMs,
+                        onPartialText = { partial ->
+                            _streamingReply.value = partial
+                            feedLiveTts(partial, flushAll = false)
+                        }
                     )
                 } else {
                     _taskStage.value = when {
@@ -592,7 +650,14 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                         soulTone = tone,
                         reasoningMode = currentSettings.reasoningMode,
                         attachment = attachment,
-                        onPartialText = { partial -> _streamingReply.value = partial }
+                        historyLimit = currentSettings.historyMessageLimit,
+                        trimHistoryCodeBlocks = currentSettings.trimHistoryCodeBlocks,
+                        streamThrottleMs = currentSettings.streamThrottleMs,
+                        allowFailover = currentSettings.autoFailoverOnRateLimit,
+                        onPartialText = { partial ->
+                            _streamingReply.value = partial
+                            feedLiveTts(partial, flushAll = false)
+                        }
                     )
                 }
                 aiLoopBreaker.recordOutcome(text, succeeded = true)
@@ -616,8 +681,12 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                 if (cloudNode != null) {
                     repo.updateWaterfallNode(cloudNode.copy(tokensUsed = cloudNode.tokensUsed + reply.tokenCount))
                 }
-                if (forceSpeakReply || _openTalkEnabled.value) {
-                    voiceController.speakChunked(reply.text, currentSettings.activeVoiceProfile, tone)
+                if (shouldSpeakReply) {
+                    if (useLiveStreamTts) {
+                        feedLiveTts(reply.text, flushAll = true)
+                    } else {
+                        voiceController.speakWithSettings(reply.text, currentSettings, tone)
+                    }
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e("HydraViewModel", "Streaming request timed out", e)
@@ -936,7 +1005,23 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun speakMessage(text: String) {
-        voiceController.speakChunked(text, settings.value.activeVoiceProfile, _soulTone.value)
+        voiceController.speakWithSettings(text, settings.value, _soulTone.value)
+    }
+
+    fun previewVoice() {
+        voiceController.previewVoice(settings.value, _soulTone.value)
+    }
+
+    fun resetSettingsToDefaults() {
+        prefs.resetCustomizableDefaults()
+        _statusBanner.value = "Preferences reset to defaults."
+    }
+
+    fun retryLastAvatarPrompt() {
+        val lastUser = messages.value.lastOrNull { it.role == "user" }?.content?.trim().orEmpty()
+        if (lastUser.isNotBlank()) {
+            sendAvatarVoicePrompt(lastUser)
+        }
     }
 
     fun cycleSoulTone() {
@@ -956,7 +1041,7 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
 
     fun probeBrainUds() {
         viewModelScope.launch {
-            val status = withContext(Dispatchers.IO) { udsClient.probe() }
+            val status = withContext(Dispatchers.IO) { udsClient.probe(forceProbe = true) }
             _udsStatus.value = status
             _statusBanner.value = if (status.reachable) {
                 "Brain UDS online at ${status.endpoint}"

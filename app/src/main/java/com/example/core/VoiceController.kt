@@ -11,17 +11,37 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 private const val TAG = "VoiceController"
 
-class VoiceController(context: Context) : TextToSpeech.OnInitListener {
+data class InstalledVoiceOption(
+    val name: String,
+    val label: String,
+    val localeTag: String,
+    val quality: Int,
+    val isNetwork: Boolean
+)
+
+class VoiceController(
+    context: Context,
+    private val vaultStore: EncryptedVaultStore? = null
+) : TextToSpeech.OnInitListener {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val neuralTtsClient: NeuralTtsClient? = vaultStore?.let { NeuralTtsClient(it) }
 
     private var tts: TextToSpeech? = try {
         TextToSpeech(appContext, this)
@@ -31,10 +51,14 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
     }
     private var ttsReady = false
     private var lastUtteranceId: String? = null
-    private var pendingSpeech: Pair<String, String>? = null
+    private var pendingSpeech: Triple<String, HydraSettings?, Pair<String, SoulToneState?>>? = null
+    private var activeNeuralJob: Job? = null
+    private var lastAppliedVoiceName: String = ""
+    private var cachedInstalledVoices: List<Voice> = emptyList()
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var onFinalTranscript: ((String) -> Unit)? = null
+    private var onBatchFinished: (() -> Unit)? = null
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
@@ -45,7 +69,6 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
     private val _partialTranscript = MutableStateFlow("")
     val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
 
-    // Normalized 0f..1f microphone level derived from onRmsChanged
     private val _soundLevel = MutableStateFlow(0f)
     val soundLevel: StateFlow<Float> = _soundLevel.asStateFlow()
 
@@ -61,12 +84,20 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
     private val _lipLevel = MutableStateFlow(0f)
     val lipLevel: StateFlow<Float> = _lipLevel.asStateFlow()
 
-    private var activeWordBurst = 0f
+    private val _availableVoices = MutableStateFlow<List<InstalledVoiceOption>>(emptyList())
+    val availableVoices: StateFlow<List<InstalledVoiceOption>> = _availableVoices.asStateFlow()
+
+    private val _activeTtsLabel = MutableStateFlow("Device Neural")
+    val activeTtsLabel: StateFlow<String> = _activeTtsLabel.asStateFlow()
 
     init {
         if (tts == null) {
             _voiceError.value = "Text-to-Speech engine could not be initialized on this device."
         }
+    }
+
+    fun setOnSpeechBatchFinished(callback: (() -> Unit)?) {
+        onBatchFinished = callback
     }
 
     override fun onInit(status: Int) {
@@ -96,40 +127,37 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
                 .build()
         )
 
+        refreshInstalledVoices(engine)
+
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
                 _isSpeaking.value = true
-                activeWordBurst = 0.85f
-                _lipLevel.value = 0.85f
+                _lipLevel.value = 0.78f
             }
 
             override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
-                // Modulate mouth openness with word length/position for crisp syllable lip-sync
                 val span = (end - start).coerceIn(1, 12)
-                val target = (0.35f + (span / 12f) * 0.65f).coerceIn(0.35f, 1.0f)
-                activeWordBurst = target
+                val target = (0.36f + (span / 12f) * 0.64f).coerceIn(0.36f, 1.0f)
                 _lipLevel.value = target
             }
 
             override fun onDone(utteranceId: String?) {
                 if (utteranceId == null || utteranceId == lastUtteranceId) {
                     _isSpeaking.value = false
-                    activeWordBurst = 0f
                     _lipLevel.value = 0f
+                    mainHandler.post { onBatchFinished?.invoke() }
                 }
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
                 _isSpeaking.value = false
-                activeWordBurst = 0f
                 _lipLevel.value = 0f
                 _voiceError.value = "Text-to-Speech playback failed."
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
                 _isSpeaking.value = false
-                activeWordBurst = 0f
                 _lipLevel.value = 0f
                 _voiceError.value = "Text-to-Speech playback error (code $errorCode)."
             }
@@ -138,9 +166,90 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
         ttsReady = true
         _ttsReadyState.value = true
 
-        pendingSpeech?.let { (text, profile) ->
+        // Fixed bug: now preserves SoulToneState & HydraSettings when speech was queued before onInit!
+        pendingSpeech?.let { (text, pendingSettings, profileAndTone) ->
             pendingSpeech = null
-            speakChunked(text, profile)
+            if (pendingSettings != null) {
+                speakWithSettings(text, pendingSettings, profileAndTone.second)
+            } else {
+                speakChunked(text, profileAndTone.first, profileAndTone.second)
+            }
+        }
+    }
+
+    private fun refreshInstalledVoices(engine: TextToSpeech) {
+        val raw = runCatching { engine.voices?.toList().orEmpty() }.getOrDefault(emptyList())
+        cachedInstalledVoices = raw
+        val options = raw
+            .filter { it.locale?.language.equals("en", ignoreCase = true) }
+            .sortedWith(
+                compareByDescending<Voice> { scoreVoiceQuality(it) }
+                    .thenBy { it.name }
+            )
+            .take(18)
+            .map { v ->
+                val locTag = v.locale?.toLanguageTag().orEmpty()
+                val qualityLabel = when {
+                    v.quality >= Voice.QUALITY_VERY_HIGH -> "HD"
+                    v.quality >= Voice.QUALITY_HIGH -> "HQ"
+                    else -> "STD"
+                }
+                val shortName = v.name
+                    .removePrefix("en-us-x-")
+                    .removePrefix("en-gb-x-")
+                    .removeSuffix("-local")
+                    .removeSuffix("-network")
+                    .replace('-', ' ')
+                    .uppercase(Locale.US)
+                InstalledVoiceOption(
+                    name = v.name,
+                    label = "$shortName ($qualityLabel)",
+                    localeTag = locTag,
+                    quality = v.quality,
+                    isNetwork = v.isNetworkConnectionRequired
+                )
+            }
+        _availableVoices.value = options
+    }
+
+    private fun scoreVoiceQuality(v: Voice): Int {
+        var score = v.quality
+        val lower = v.name.lowercase(Locale.US)
+        if ("neural" in lower || "wavenet" in lower || "studio" in lower) score += 200
+        if (!v.isNetworkConnectionRequired) score += 40 // fast & reliable offline
+        if (v.locale?.country.equals("US", ignoreCase = true)) score += 20
+        return score
+    }
+
+    private fun applyBestAndroidVoice(engine: TextToSpeech, voiceProfile: String, preferredVoiceName: String) {
+        val desiredName = preferredVoiceName.trim()
+        val chosen: Voice? = if (desiredName.isNotEmpty()) {
+            cachedInstalledVoices.firstOrNull { it.name == desiredName }
+        } else {
+            val targetCountry = if (voiceProfile == "bf_emma") "GB" else "US"
+            val prefersMale = voiceProfile == "am_adam"
+            cachedInstalledVoices
+                .filter { it.locale?.language.equals("en", ignoreCase = true) }
+                .sortedWith(
+                    compareByDescending<Voice> { v ->
+                        var s = scoreVoiceQuality(v)
+                        if (v.locale?.country.equals(targetCountry, ignoreCase = true)) s += 150
+                        val n = v.name.lowercase(Locale.US)
+                        val soundsMale = ("male" in n && "female" !in n) || "-iom-" in n || "-rjs-" in n || "-tpd-" in n
+                        val soundsFemale = "female" in n || "-sfg-" in n || "-tpc-" in n || "-iob-" in n || "-fis-" in n
+                        if (prefersMale && soundsMale) s += 80
+                        if (!prefersMale && soundsFemale) s += 80
+                        s
+                    }
+                )
+                .firstOrNull()
+        }
+
+        if (chosen != null && chosen.name != lastAppliedVoiceName) {
+            val res = runCatching { engine.setVoice(chosen) }.getOrDefault(TextToSpeech.ERROR)
+            if (res == TextToSpeech.SUCCESS) {
+                lastAppliedVoiceName = chosen.name
+            }
         }
     }
 
@@ -156,29 +265,145 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
         }
     }
 
-    fun speakChunked(text: String, voiceProfile: String, tone: SoulToneState? = null) {
+    /**
+     * Speaks full text using the user's configured TTS engine:
+     * tries streaming neural cloud TTS (ElevenLabs / OpenAI) when configured & enabled,
+     * and gracefully falls back to high-quality Android Neural TTS with no silent failure.
+     */
+    fun speakWithSettings(
+        text: String,
+        settings: HydraSettings,
+        tone: SoulToneState? = null,
+        notifyBatchFinished: Boolean = true
+    ) {
         val clean = TtsHumanizer.prepare(text)
         if (clean.isBlank()) return
 
+        val resolvedNeural = neuralTtsClient?.resolveEngine(settings.ttsEngineMode)
+        if (resolvedNeural != null && neuralTtsClient != null) {
+            stopSpeakingOnly()
+            activeNeuralJob = scope.launch {
+                _activeTtsLabel.value = resolvedNeural
+                _voiceError.value = null
+                val effectiveSpeed = (settings.ttsSpeedScale * (tone?.rateMultiplier ?: 1f)).coerceIn(0.75f, 1.35f)
+                val result = neuralTtsClient.streamAndPlay(
+                    text = clean,
+                    engineMode = settings.ttsEngineMode,
+                    openAiVoice = settings.openAiTtsVoice,
+                    elevenLabsVoiceId = settings.elevenLabsVoiceId,
+                    speed = effectiveSpeed,
+                    onAmplitude = { amp -> _lipLevel.value = amp },
+                    onStarted = { _isSpeaking.value = true }
+                )
+                if (result.isSuccess) {
+                    _isSpeaking.value = false
+                    _lipLevel.value = 0f
+                    if (notifyBatchFinished) onBatchFinished?.invoke()
+                } else {
+                    Log.w(TAG, "Neural TTS failed; falling back to Device Neural", result.exceptionOrNull())
+                    _activeTtsLabel.value = "Device Neural (fallback)"
+                    speakDeviceInternal(
+                        clean = clean,
+                        voiceProfile = settings.activeVoiceProfile,
+                        preferredVoiceName = settings.androidVoiceName,
+                        speedScale = settings.ttsSpeedScale,
+                        pitchScale = settings.ttsPitchScale,
+                        tone = tone,
+                        flush = true
+                    )
+                }
+            }
+            return
+        }
+
+        _activeTtsLabel.value = "Device Neural"
+        speakDeviceInternal(
+            clean = clean,
+            voiceProfile = settings.activeVoiceProfile,
+            preferredVoiceName = settings.androidVoiceName,
+            speedScale = settings.ttsSpeedScale,
+            pitchScale = settings.ttsPitchScale,
+            tone = tone,
+            flush = true
+        )
+    }
+
+    /**
+     * Queues a single completed sentence immediately during LLM streaming for sub-second first-voice.
+     */
+    fun speakStreamingSentence(
+        sentence: String,
+        settings: HydraSettings,
+        tone: SoulToneState? = null,
+        isFirst: Boolean
+    ) {
+        val clean = TtsHumanizer.prepare(sentence)
+        if (clean.isBlank()) return
+        if (isFirst) {
+            activeNeuralJob?.cancel()
+            activeNeuralJob = null
+        }
+        _activeTtsLabel.value = "Device Neural (Live Stream)"
+        speakDeviceInternal(
+            clean = clean,
+            voiceProfile = settings.activeVoiceProfile,
+            preferredVoiceName = settings.androidVoiceName,
+            speedScale = settings.ttsSpeedScale,
+            pitchScale = settings.ttsPitchScale,
+            tone = tone,
+            flush = isFirst
+        )
+    }
+
+    fun previewVoice(settings: HydraSettings, tone: SoulToneState? = null) {
+        val sample = "Voice check online. I am ready to assist whenever you need me."
+        speakWithSettings(sample, settings, tone, notifyBatchFinished = false)
+    }
+
+    fun speakChunked(text: String, voiceProfile: String, tone: SoulToneState? = null) {
+        val clean = TtsHumanizer.prepare(text)
+        if (clean.isBlank()) return
+        speakDeviceInternal(
+            clean = clean,
+            voiceProfile = voiceProfile,
+            preferredVoiceName = "",
+            speedScale = 1.0f,
+            pitchScale = 1.0f,
+            tone = tone,
+            flush = true
+        )
+    }
+
+    private fun speakDeviceInternal(
+        clean: String,
+        voiceProfile: String,
+        preferredVoiceName: String,
+        speedScale: Float,
+        pitchScale: Float,
+        tone: SoulToneState?,
+        flush: Boolean
+    ) {
         val engine = tts
         if (engine == null) {
             _voiceError.value = "Text-to-Speech engine is not available on this device."
             return
         }
         if (!ttsReady) {
-            pendingSpeech = clean to voiceProfile
+            pendingSpeech = Triple(clean, null, voiceProfile to tone)
             return
         }
 
+        applyBestAndroidVoice(engine, voiceProfile, preferredVoiceName)
+
         val (basePitch, baseRate) = when (voiceProfile) {
-            "af_bella" -> 1.06f to 1.04f
-            "af_sarah" -> 1.12f to 0.98f
-            "am_adam" -> 0.88f to 1.02f
-            "bf_emma" -> 1.02f to 0.96f
+            "af_bella" -> 1.04f to 1.02f
+            "af_sarah" -> 1.10f to 0.98f
+            "am_adam" -> 0.89f to 1.01f
+            "bf_emma" -> 1.01f to 0.96f
             else -> 1.0f to 1.0f
         }
-        val pitch = (basePitch * (tone?.pitchMultiplier ?: 1f)).coerceIn(0.8f, 1.25f)
-        val rate = (baseRate * (tone?.rateMultiplier ?: 1f)).coerceIn(0.8f, 1.25f)
+        val pitch = (basePitch * pitchScale * (tone?.pitchMultiplier ?: 1f)).coerceIn(0.75f, 1.30f)
+        val rate = (baseRate * speedScale * (tone?.rateMultiplier ?: 1f)).coerceIn(0.75f, 1.40f)
         engine.setPitch(pitch)
         engine.setSpeechRate(rate)
 
@@ -200,11 +425,11 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
         }
         if (chunks.isEmpty()) return
 
-        val batchId = System.currentTimeMillis()
+        val batchId = System.nanoTime()
         lastUtteranceId = "hydra_utt_${batchId}_${chunks.lastIndex}"
         var queuedAny = false
         chunks.forEachIndexed { idx, chunk ->
-            val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            val mode = if (flush && idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             val res = engine.speak(chunk, mode, null, "hydra_utt_${batchId}_$idx")
             if (res == TextToSpeech.SUCCESS) {
                 queuedAny = true
@@ -234,7 +459,6 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
                 return@post
             }
 
-            // Interrupt active TTS so mic doesn't hear the app speaking
             stopSpeakingOnly()
 
             try {
@@ -258,7 +482,6 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
                     }
 
                     override fun onRmsChanged(rmsdB: Float) {
-                        // Typical Android SpeechRecognizer RMS range is roughly -2 dB .. 10 dB
                         val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                         _soundLevel.value = normalized
                         if (normalized > _peakSoundLevel.value) {
@@ -320,9 +543,9 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3000L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2200L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1900L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
                     putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
                 }
 
@@ -342,7 +565,6 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
             try {
                 speechRecognizer?.stopListening()
             } catch (_: Exception) {
-                // Ignore stop errors when already idle
             }
             _isListening.value = false
             _soundLevel.value = 0f
@@ -354,7 +576,6 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
             try {
                 speechRecognizer?.cancel()
             } catch (_: Exception) {
-                // Ignore cancel errors
             }
             _isListening.value = false
             _soundLevel.value = 0f
@@ -363,13 +584,13 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
     }
 
     private fun stopSpeakingOnly() {
+        activeNeuralJob?.cancel()
+        activeNeuralJob = null
         try {
             tts?.stop()
         } catch (_: Exception) {
-            // Ignore
         }
         _isSpeaking.value = false
-        activeWordBurst = 0f
         _lipLevel.value = 0f
     }
 
@@ -380,19 +601,19 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
 
     fun shutdown() {
         stopSpeakingOnly()
+        scope.cancel()
         mainHandler.post {
             try {
                 speechRecognizer?.destroy()
             } catch (_: Exception) {
-                // Ignore
             }
             speechRecognizer = null
             onFinalTranscript = null
+            onBatchFinished = null
         }
         try {
             tts?.shutdown()
         } catch (_: Exception) {
-            // Ignore
         }
         tts = null
         ttsReady = false

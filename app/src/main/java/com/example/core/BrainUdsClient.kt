@@ -103,7 +103,23 @@ class BrainUdsClient(context: Context) {
         return null
     }
 
-    fun probe(): BrainUdsStatus {
+    @Volatile
+    private var lastProbeStatus: BrainUdsStatus? = null
+
+    @Volatile
+    private var lastProbeAtMs: Long = 0L
+
+    fun invalidateCache() {
+        lastProbeStatus = null
+        lastProbeAtMs = 0L
+    }
+
+    fun probe(forceProbe: Boolean = false): BrainUdsStatus {
+        val now = System.currentTimeMillis()
+        val cached = lastProbeStatus
+        if (!forceProbe && cached != null && !cached.reachable && now - lastProbeAtMs < 5_000L) {
+            return cached
+        }
         val names = candidateNames().joinToString(" / ") { "@$it" }
         val pair = openConnectedSocket()
         if (pair == null) {
@@ -114,7 +130,10 @@ class BrainUdsClient(context: Context) {
                 endpoint = names,
                 detail = "Standalone C++20 brain daemon not running (using Firebase AI Logic / Vault cloud route).",
                 linkState = BrainLinkState.STANDBY
-            )
+            ).also {
+                lastProbeStatus = it
+                lastProbeAtMs = now
+            }
         }
         val (socket, endpoint) = pair
         return try {

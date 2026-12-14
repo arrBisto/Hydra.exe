@@ -1,16 +1,22 @@
 package com.example.core
 
+import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
+
+private val CLOUD_JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+private val FENCED_CODE_HISTORY_REGEX = Regex("```[a-zA-Z0-9_+-]*\\s*[\\s\\S]*?```")
 
 enum class CloudProvider(
     val displayName: String,
@@ -83,9 +89,15 @@ data class ProviderKeyStatus(
     val detail: String
 )
 
+private data class StreamResult(
+    val text: String,
+    val realTokens: Int?
+)
+
 /**
- * Direct HTTPS SSE streaming client backed strictly by keys sealed inside [EncryptedVaultStore].
- * Falls back automatically to OPENROUTER_API_KEY when a provider-specific key is absent.
+ * Direct HTTPS SSE streaming client backed by a shared OkHttpClient (HTTP/2 + TLS pooling),
+ * instant coroutine cancellation, throttled UI updates, history pruning, concurrent key probes,
+ * and real API token usage parsing.
  */
 class MultiProviderCloudClient(private val vaultStore: EncryptedVaultStore) {
 
@@ -113,12 +125,33 @@ class MultiProviderCloudClient(private val vaultStore: EncryptedVaultStore) {
         return resolveKey(provider, allowOpenRouterFallback) != null
     }
 
+    private fun pruneHistory(
+        history: List<Pair<String, String>>,
+        limit: Int,
+        trimCodeBlocks: Boolean
+    ): List<Pair<String, String>> {
+        val windowed = history.takeLast(limit.coerceIn(2, 24))
+        if (!trimCodeBlocks || windowed.size <= 2) return windowed
+        return windowed.mapIndexed { idx, (role, content) ->
+            // Keep the two most recent turns intact; condense bulky code blocks in older turns
+            if (idx < windowed.size - 2 && content.length > 420) {
+                val condensed = content.replace(FENCED_CODE_HISTORY_REGEX, "[code block omitted for brevity]")
+                role to condensed
+            } else {
+                role to content
+            }
+        }
+    }
+
     suspend fun streamReply(
         requestedProvider: CloudProvider,
         allowOpenRouterFallback: Boolean,
         prompt: String,
         history: List<Pair<String, String>>,
         systemPrompt: String,
+        historyLimit: Int = 10,
+        trimCodeBlocks: Boolean = true,
+        streamThrottleMs: Int = 50,
         onPartialText: (String) -> Unit
     ): AiResponse = withContext(Dispatchers.IO) {
         val resolved = resolveKey(requestedProvider, allowOpenRouterFallback)
@@ -128,29 +161,35 @@ class MultiProviderCloudClient(private val vaultStore: EncryptedVaultStore) {
             )
         val (apiKey, effectiveProvider, routedViaOpenRouter) = resolved
         val modelId = if (routedViaOpenRouter) requestedProvider.openRouterModelId else effectiveProvider.defaultModel
+        val prunedHistory = pruneHistory(history, historyLimit, trimCodeBlocks)
 
-        val fullText = if (effectiveProvider == CloudProvider.ANTHROPIC) {
-            streamAnthropic(effectiveProvider.endpointUrl, apiKey, modelId, systemPrompt, history, prompt, onPartialText)
+        val result = if (effectiveProvider == CloudProvider.ANTHROPIC) {
+            streamAnthropic(
+                effectiveProvider.endpointUrl, apiKey, modelId, systemPrompt, prunedHistory, prompt, streamThrottleMs, onPartialText
+            )
         } else {
-            streamOpenAiCompat(effectiveProvider, apiKey, modelId, systemPrompt, history, prompt, onPartialText)
+            streamOpenAiCompat(
+                effectiveProvider, apiKey, modelId, systemPrompt, prunedHistory, prompt, streamThrottleMs, onPartialText
+            )
         }
 
-        if (fullText.isBlank()) {
+        if (result.text.isBlank()) {
             throw IllegalStateException("${effectiveProvider.displayName} returned an empty response.")
         }
 
+        val tokens = result.realTokens ?: ((prompt.length + result.text.length) / 4).coerceAtLeast(8)
         val trace = buildString {
             appendLine("Provider: ${effectiveProvider.displayName}${if (routedViaOpenRouter) " (auto-fallback for ${requestedProvider.displayName})" else ""}")
             appendLine("Model: $modelId")
-            appendLine("Transport: Direct HTTPS SSE (Keystore Vault)")
+            appendLine("Transport: OkHttp HTTP/2 SSE (Keystore Vault)")
+            appendLine("Tokens: $tokens${if (result.realTokens != null) " (exact)" else " (estimated)"}")
         }.trim()
 
-        val tokens = ((prompt.length + fullText.length) / 4).coerceAtLeast(8)
         AiResponse(
-            text = fullText,
+            text = result.text,
             thinkingTrace = trace,
             diffPreview = Regex("```diff\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
-                .find(fullText)?.groupValues?.getOrNull(1)?.trim().orEmpty(),
+                .find(result.text)?.groupValues?.getOrNull(1)?.trim().orEmpty(),
             modelTag = modelId,
             tokenCount = tokens,
             isSampleMode = false
@@ -164,69 +203,81 @@ class MultiProviderCloudClient(private val vaultStore: EncryptedVaultStore) {
         systemPrompt: String,
         history: List<Pair<String, String>>,
         prompt: String,
+        throttleMs: Int,
         onPartialText: (String) -> Unit
-    ): String {
+    ): StreamResult {
         val messages = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", systemPrompt))
-            history.takeLast(12).forEach { (role, content) ->
+            history.forEach { (role, content) ->
                 put(JSONObject().put("role", if (role == "user") "user" else "assistant").put("content", content))
             }
             put(JSONObject().put("role", "user").put("content", prompt))
         }
-        val body = JSONObject()
+        val bodyJson = JSONObject()
             .put("model", modelId)
             .put("stream", true)
+            .put("stream_options", JSONObject().put("include_usage", true))
             .put("messages", messages)
             .toString()
 
-        val conn = (URL(provider.endpointUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 45_000
-            doOutput = true
-            setRequestProperty("Authorization", "Bearer $apiKey")
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Accept", "text/event-stream, application/json")
-            if (provider == CloudProvider.OPENROUTER) {
-                setRequestProperty("HTTP-Referer", "https://hydra.exe.local")
-                setRequestProperty("X-Title", "Hydra.exe")
-            }
+        val reqBuilder = Request.Builder()
+            .url(provider.endpointUrl)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Accept", "text/event-stream, application/json")
+            .post(bodyJson.toRequestBody(CLOUD_JSON_MEDIA_TYPE))
+        if (provider == CloudProvider.OPENROUTER) {
+            reqBuilder.addHeader("HTTP-Referer", "https://hydra.exe.local")
+            reqBuilder.addHeader("X-Title", "Hydra.exe")
         }
-        return try {
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val err = runCatching {
-                    BufferedReader(InputStreamReader(conn.errorStream ?: conn.inputStream)).readText()
-                }.getOrDefault("")
-                throw IllegalStateException("${provider.displayName} HTTP $code: ${err.take(240)}")
+
+        val response = HttpClientProvider.awaitResponse(HttpClientProvider.shared, reqBuilder.build())
+        response.use { res ->
+            if (!res.isSuccessful) {
+                val err = runCatching { res.body?.string()?.take(240) }.getOrNull().orEmpty()
+                throw IllegalStateException("${provider.displayName} HTTP ${res.code}: $err")
             }
-            val contentType = conn.contentType.orEmpty()
+            val body = res.body ?: throw IllegalStateException("${provider.displayName} returned empty body.")
+            val contentType = res.header("Content-Type").orEmpty()
             val accumulated = StringBuilder()
+            var realTokens: Int? = null
+            var lastEmitMs = 0L
+
             if (contentType.contains("event-stream", ignoreCase = true)) {
-                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val line = reader.readLine() ?: break
-                        if (!line.startsWith("data:")) continue
-                        val data = line.removePrefix("data:").trim()
-                        if (data == "[DONE]") break
-                        val delta = runCatching {
-                            val json = JSONObject(data)
-                            val choice = json.optJSONArray("choices")?.optJSONObject(0)
-                            choice?.optJSONObject("delta")?.optString("content")
-                                ?: choice?.optJSONObject("message")?.optString("content")
-                                ?: ""
-                        }.getOrDefault("")
+                val source = body.source()
+                while (!source.exhausted()) {
+                    currentCoroutineContext().ensureActive()
+                    val line = source.readUtf8Line() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val data = line.removePrefix("data:").trim()
+                    if (data == "[DONE]") break
+                    runCatching {
+                        val json = JSONObject(data)
+                        json.optJSONObject("usage")?.let { usage ->
+                            val total = usage.optInt("total_tokens", 0)
+                            if (total > 0) realTokens = total
+                        }
+                        val choice = json.optJSONArray("choices")?.optJSONObject(0)
+                        val delta = choice?.optJSONObject("delta")?.optString("content")
+                            ?: choice?.optJSONObject("message")?.optString("content")
+                            ?: ""
                         if (delta.isNotEmpty()) {
                             accumulated.append(delta)
-                            onPartialText(accumulated.toString())
+                            val now = SystemClock.uptimeMillis()
+                            if (throttleMs <= 0 || now - lastEmitMs >= throttleMs) {
+                                lastEmitMs = now
+                                onPartialText(accumulated.toString())
+                            }
                         }
                     }
                 }
             } else {
-                val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).readText()
+                val raw = body.string()
                 val json = JSONObject(raw)
+                json.optJSONObject("usage")?.let { usage ->
+                    val total = usage.optInt("total_tokens", 0)
+                    if (total > 0) realTokens = total
+                }
                 val text = json.optJSONArray("choices")
                     ?.optJSONObject(0)
                     ?.optJSONObject("message")
@@ -234,12 +285,12 @@ class MultiProviderCloudClient(private val vaultStore: EncryptedVaultStore) {
                     .orEmpty()
                 if (text.isNotEmpty()) {
                     accumulated.append(text)
-                    onPartialText(text)
                 }
             }
-            accumulated.toString()
-        } finally {
-            conn.disconnect()
+            if (accumulated.isNotEmpty()) {
+                onPartialText(accumulated.toString())
+            }
+            return StreamResult(accumulated.toString(), realTokens)
         }
     }
 
@@ -250,77 +301,100 @@ class MultiProviderCloudClient(private val vaultStore: EncryptedVaultStore) {
         systemPrompt: String,
         history: List<Pair<String, String>>,
         prompt: String,
+        throttleMs: Int,
         onPartialText: (String) -> Unit
-    ): String {
+    ): StreamResult {
         val messages = JSONArray().apply {
-            history.takeLast(12).forEach { (role, content) ->
+            history.forEach { (role, content) ->
                 put(JSONObject().put("role", if (role == "user") "user" else "assistant").put("content", content))
             }
             put(JSONObject().put("role", "user").put("content", prompt))
         }
-        val body = JSONObject()
+        val bodyJson = JSONObject()
             .put("model", modelId)
-            .put("max_tokens", 1024)
+            .put("max_tokens", 1536)
             .put("system", systemPrompt)
             .put("stream", true)
             .put("messages", messages)
             .toString()
 
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 45_000
-            doOutput = true
-            setRequestProperty("x-api-key", apiKey)
-            setRequestProperty("anthropic-version", "2023-06-01")
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Accept", "text/event-stream, application/json")
-        }
-        return try {
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val err = runCatching {
-                    BufferedReader(InputStreamReader(conn.errorStream ?: conn.inputStream)).readText()
-                }.getOrDefault("")
-                throw IllegalStateException("Anthropic HTTP $code: ${err.take(240)}")
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("x-api-key", apiKey)
+            .addHeader("anthropic-version", "2023-06-01")
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Accept", "text/event-stream, application/json")
+            .post(bodyJson.toRequestBody(CLOUD_JSON_MEDIA_TYPE))
+            .build()
+
+        val response = HttpClientProvider.awaitResponse(HttpClientProvider.shared, request)
+        response.use { res ->
+            if (!res.isSuccessful) {
+                val err = runCatching { res.body?.string()?.take(240) }.getOrNull().orEmpty()
+                throw IllegalStateException("Anthropic HTTP ${res.code}: $err")
             }
+            val body = res.body ?: throw IllegalStateException("Anthropic returned empty body.")
             val accumulated = StringBuilder()
-            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val line = reader.readLine() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val data = line.removePrefix("data:").trim()
-                    if (data.isEmpty() || data == "[DONE]") continue
-                    val delta = runCatching {
-                        val json = JSONObject(data)
-                        when (json.optString("type")) {
-                            "content_block_delta" -> json.optJSONObject("delta")?.optString("text").orEmpty()
-                            "message" -> json.optJSONArray("content")?.optJSONObject(0)?.optString("text").orEmpty()
-                            else -> ""
+            var inputTokens = 0
+            var outputTokens = 0
+            var lastEmitMs = 0L
+
+            val source = body.source()
+            while (!source.exhausted()) {
+                currentCoroutineContext().ensureActive()
+                val line = source.readUtf8Line() ?: break
+                if (!line.startsWith("data:")) continue
+                val data = line.removePrefix("data:").trim()
+                if (data.isEmpty() || data == "[DONE]") continue
+                runCatching {
+                    val json = JSONObject(data)
+                    when (json.optString("type")) {
+                        "message_start" -> {
+                            inputTokens = json.optJSONObject("message")
+                                ?.optJSONObject("usage")
+                                ?.optInt("input_tokens", 0) ?: inputTokens
                         }
-                    }.getOrDefault("")
-                    if (delta.isNotEmpty()) {
-                        accumulated.append(delta)
-                        onPartialText(accumulated.toString())
+                        "message_delta" -> {
+                            outputTokens = json.optJSONObject("usage")
+                                ?.optInt("output_tokens", outputTokens) ?: outputTokens
+                        }
+                        "content_block_delta" -> {
+                            val delta = json.optJSONObject("delta")?.optString("text").orEmpty()
+                            if (delta.isNotEmpty()) {
+                                accumulated.append(delta)
+                                val now = SystemClock.uptimeMillis()
+                                if (throttleMs <= 0 || now - lastEmitMs >= throttleMs) {
+                                    lastEmitMs = now
+                                    onPartialText(accumulated.toString())
+                                }
+                            }
+                        }
+                        "message" -> {
+                            val text = json.optJSONArray("content")?.optJSONObject(0)?.optString("text").orEmpty()
+                            if (text.isNotEmpty()) accumulated.append(text)
+                        }
                     }
                 }
             }
-            accumulated.toString()
-        } finally {
-            conn.disconnect()
+            if (accumulated.isNotEmpty()) {
+                onPartialText(accumulated.toString())
+            }
+            val totalTokens = (inputTokens + outputTokens).takeIf { it > 0 }
+            return StreamResult(accumulated.toString(), totalTokens)
         }
     }
 
     suspend fun probeAllKeys(allowOpenRouterFallback: Boolean): List<ProviderKeyStatus> =
         withContext(Dispatchers.IO) {
-            CloudProvider.entries
-                .filter { it != CloudProvider.GEMINI_FIREBASE }
-                .map { provider -> probeSingle(provider, allowOpenRouterFallback) }
+            coroutineScope {
+                CloudProvider.entries
+                    .filter { it != CloudProvider.GEMINI_FIREBASE }
+                    .map { provider -> async { probeSingle(provider, allowOpenRouterFallback) } }
+                    .awaitAll()
+            }
         }
 
-    private fun probeSingle(provider: CloudProvider, allowOpenRouterFallback: Boolean): ProviderKeyStatus {
+    private suspend fun probeSingle(provider: CloudProvider, allowOpenRouterFallback: Boolean): ProviderKeyStatus {
         val directKey = vaultStore.readSecret(provider.vaultAlias)
             ?: if (provider == CloudProvider.OPENROUTER) vaultStore.readSecret("OPENROUTER_KEY") else null
 
@@ -348,28 +422,26 @@ class MultiProviderCloudClient(private val vaultStore: EncryptedVaultStore) {
             }
         }
 
-        val conn = (URL(provider.probeUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 7_000
-            readTimeout = 7_000
-            if (provider == CloudProvider.ANTHROPIC) {
-                setRequestProperty("x-api-key", directKey)
-                setRequestProperty("anthropic-version", "2023-06-01")
-            } else {
-                setRequestProperty("Authorization", "Bearer $directKey")
-            }
+        val reqBuilder = Request.Builder().url(provider.probeUrl).get()
+        if (provider == CloudProvider.ANTHROPIC) {
+            reqBuilder.addHeader("x-api-key", directKey)
+            reqBuilder.addHeader("anthropic-version", "2023-06-01")
+        } else {
+            reqBuilder.addHeader("Authorization", "Bearer $directKey")
         }
+
         return try {
-            val code = conn.responseCode
-            if (code in 200..299) {
-                ProviderKeyStatus(provider, true, false, "ACTIVE", "HTTP $code • Key verified live")
-            } else {
-                ProviderKeyStatus(provider, true, false, "ERROR", "HTTP $code • Check key validity/quota")
+            HttpClientProvider.awaitResponse(HttpClientProvider.probeClient, reqBuilder.build()).use { res ->
+                if (res.isSuccessful) {
+                    ProviderKeyStatus(provider, true, false, "ACTIVE", "HTTP ${res.code} • Key verified live")
+                } else {
+                    ProviderKeyStatus(provider, true, false, "ERROR", "HTTP ${res.code} • Check key validity/quota")
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             ProviderKeyStatus(provider, true, false, "ERROR", e.localizedMessage ?: "Network probe failed")
-        } finally {
-            conn.disconnect()
         }
     }
 }
