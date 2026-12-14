@@ -1,0 +1,6 @@
+{
+  "name": "Hydra.exe",
+  "description": "OLED Pure Black multi-workspace AI command launcher, local vault, device telemetry console, and developer workstation for Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

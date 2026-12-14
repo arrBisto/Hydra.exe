@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Hydra.exe</string>
+    <string name="brand_title">HYDRA.EXE</string>
+    <string name="brand_subtitle">Autonomous Engineering &amp; Memory Workstation</string>
+    <string name="ai_firebase_notice">AI responses are currently running in offline sample mode. Enable Firebase AI Logic to connect live Gemini orchestration.</string>
+    <string name="notification_channel_telemetry">Hydra Telemetry Monitor</string>
+    <string name="notification_action_stop">STOP</string>
+    <string name="home_cd">Return to Command Launcher</string>
+</resources>
