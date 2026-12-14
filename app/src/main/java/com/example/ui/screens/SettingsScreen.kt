@@ -516,6 +516,12 @@ fun SettingsScreen(
                             checked = settings.autoFailoverOnRateLimit,
                             onCheckedChange = { v -> onUpdateSettings { it.copy(autoFailoverOnRateLimit = v) } }
                         )
+                        SettingToggleRow(
+                            title = "AI Terminal & App Tool Access",
+                            description = "Lets the AI run safe sandbox terminal commands, save Brain notes, inspect telemetry, and switch screens for you.",
+                            checked = settings.aiToolAccessEnabled,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(aiToolAccessEnabled = v) } }
+                        )
                     }
                 }
             }

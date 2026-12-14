@@ -378,7 +378,8 @@ class LocalModelScanner(private val context: Context) {
     }
 
     fun inspectNativeLibraries(): List<NativeLibStatus> {
-        val libDir = File(context.applicationInfo.nativeLibraryDir)
+        val rawDir = context.applicationInfo?.nativeLibraryDir
+        val libDir = if (!rawDir.isNullOrBlank()) File(rawDir) else null
         val targets = listOf(
             "liblilith_brain.so" to "Standalone C++20 Lilith/Hydra Brain daemon",
             "libproot.so" to "Userspace proot launcher (Kali rootfs)",
@@ -388,17 +389,18 @@ class LocalModelScanner(private val context: Context) {
             "libllama.so" to "llama.cpp ARM64 runtime"
         )
         return targets.map { (fileName, role) ->
-            val f = File(libDir, fileName)
+            val f = libDir?.let { File(it, fileName) }
+            val exists = f != null && f.exists() && f.isFile
             NativeLibStatus(
                 fileName = fileName,
                 role = role,
-                bundled = f.exists() && f.isFile,
-                sizeBytes = if (f.exists()) f.length() else 0L
+                bundled = exists,
+                sizeBytes = if (exists && f != null) f.length() else 0L
             )
         }
     }
 
-    fun nativeLibraryDirPath(): String = context.applicationInfo.nativeLibraryDir
+    fun nativeLibraryDirPath(): String = context.applicationInfo?.nativeLibraryDir.orEmpty()
 
     private fun classifyModel(lowerName: String): String = when {
         "mmproj" in lowerName || "gemma" in lowerName || "llava" in lowerName || "vision" in lowerName -> "Vision"

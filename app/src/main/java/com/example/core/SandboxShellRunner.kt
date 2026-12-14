@@ -72,12 +72,16 @@ class SandboxShellRunner(context: Context) {
                 """
                 Built-in sandbox commands (${if (quarantined) "QUARANTINE TMP" else "WORKSPACE"}):
                   ls [dir]          List files inside sandbox
+                  tree              List sandbox directory tree
+                  find [query]      Find files matching name
                   pwd               Show logical sandbox path
                   cat <file>        Print UTF-8 file contents
                   touch <file>      Create empty file
                   mkdir <dir>       Create directory
                   echo <text>       Print text
                   write <file> <t>  Write text to file
+                  append <file> <t> Append text line to file
+                  rm <file>         Delete file inside sandbox
                   date              Current device timestamp
                   uname             Device ABI and kernel info
                   mem               Current RAM & temperature telemetry
@@ -147,6 +151,32 @@ class SandboxShellRunner(context: Context) {
                 val ok = target.mkdirs() || target.isDirectory
                 if (ok) ShellResult("dir ready: ${target.name}/", 0) else ShellResult("mkdir failed", 1)
             }
+            "tree" -> {
+                val lines = mutableListOf<String>()
+                fun walk(dir: File, prefix: String, depth: Int) {
+                    if (depth > 4) return
+                    val items = dir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name })).orEmpty()
+                    items.forEachIndexed { idx, f ->
+                        val last = idx == items.lastIndex
+                        val branch = if (last) "└── " else "├── "
+                        lines.add("$prefix$branch${f.name}${if (f.isDirectory) "/" else " (${f.length()}B)"}")
+                        if (f.isDirectory) walk(f, prefix + if (last) "    " else "│   ", depth + 1)
+                    }
+                }
+                lines.add(if (quarantined) "/quarantine" else "/workspace")
+                walk(root, "", 0)
+                ShellResult(lines.joinToString("\n"), 0)
+            }
+            "find" -> {
+                val query = args.firstOrNull().orEmpty().lowercase(Locale.US)
+                val matches = root.walkTopDown()
+                    .filter { it != root }
+                    .filter { query.isEmpty() || it.name.lowercase(Locale.US).contains(query) }
+                    .take(60)
+                    .map { it.relativeTo(root).path + if (it.isDirectory) "/" else "" }
+                    .toList()
+                ShellResult(if (matches.isEmpty()) "(no matching entries)" else matches.joinToString("\n"), 0)
+            }
             "write" -> {
                 if (args.size < 2) return ShellResult("usage: write <file> <text>", 1)
                 val rel = args[0]
@@ -155,6 +185,26 @@ class SandboxShellRunner(context: Context) {
                 target.parentFile?.mkdirs()
                 target.writeText(args.drop(1).joinToString(" "))
                 ShellResult("wrote ${target.length()} bytes to ${target.name}", 0)
+            }
+            "append" -> {
+                if (args.size < 2) return ShellResult("usage: append <file> <text>", 1)
+                val rel = args[0]
+                val target = resolveSafePath(root, rel)
+                    ?: return ShellResult("error: path escapes sandbox boundary", 1)
+                target.parentFile?.mkdirs()
+                target.appendText(args.drop(1).joinToString(" ") + "\n")
+                ShellResult("appended to ${target.name} (${target.length()} bytes total)", 0)
+            }
+            "rm" -> {
+                val rel = args.firstOrNull() ?: return ShellResult("usage: rm <file>", 1)
+                val target = resolveSafePath(root, rel)
+                    ?: return ShellResult("error: path escapes sandbox boundary", 1)
+                if (target.canonicalPath == root.canonicalPath) {
+                    return ShellResult("error: cannot remove sandbox root", 1)
+                }
+                if (!target.exists()) return ShellResult("rm: target not found", 1)
+                val deleted = if (target.isDirectory) target.deleteRecursively() else target.delete()
+                if (deleted) ShellResult("removed: $rel", 0) else ShellResult("rm: failed to delete $rel", 1)
             }
             "scan" -> {
                 val rel = args.firstOrNull() ?: return ShellResult("usage: scan <file>", 1)
@@ -205,16 +255,17 @@ class SandboxShellRunner(context: Context) {
                 ShellResult(body, 0)
             }
             "seccomp-status" -> {
-                val libDir = File(appContext.applicationInfo.nativeLibraryDir)
+                val rawDir = appContext.applicationInfo?.nativeLibraryDir
+                val libDir = if (!rawDir.isNullOrBlank()) File(rawDir) else null
                 val libs = listOf("liblilith_brain.so", "libproot.so", "libtalloc.so", "libllama.so", "libhydra_bridge.so")
                 val report = buildString {
-                    appendLine("nativeLibraryDir: ${libDir.absolutePath}")
-                    appendLine("extractNativeLibs: ${appContext.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS != 0}")
+                    appendLine("nativeLibraryDir: ${libDir?.absolutePath ?: "unavailable"}")
+                    appendLine("extractNativeLibs: ${(appContext.applicationInfo?.flags ?: 0) and android.content.pm.ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS != 0}")
                     appendLine("Sandbox Mode: ${if (quarantined) "QUARANTINE (air-gapped)" else "WORKSPACE (app-private)"}")
                     appendLine("ABI: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
                     libs.forEach { name ->
-                        val f = File(libDir, name)
-                        appendLine("  $name -> ${if (f.exists()) "PRESENT (${f.length()}B)" else "NOT BUNDLED"}")
+                        val f = libDir?.let { File(it, name) }
+                        appendLine("  $name -> ${if (f != null && f.exists()) "PRESENT (${f.length()}B)" else "NOT BUNDLED"}")
                     }
                 }.trim()
                 ShellResult(report, 0)

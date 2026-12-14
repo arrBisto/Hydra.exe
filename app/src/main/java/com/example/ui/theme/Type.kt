@@ -27,6 +27,11 @@ val InterFont = FontFamily(
     Font(R.font.inter, FontWeight.Bold)
 )
 
+val OrbitronFont = FontFamily(
+    Font(R.font.orbitron, FontWeight.Normal),
+    Font(R.font.orbitron, FontWeight.Bold)
+)
+
 val HydraTypography = Typography(
     displaySmall = TextStyle(
         fontFamily = SpaceGrotesk,

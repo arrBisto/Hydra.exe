@@ -50,6 +50,7 @@ data class HydraSettings(
     val historyMessageLimit: Int = 10,
     val trimHistoryCodeBlocks: Boolean = true,
     val autoFailoverOnRateLimit: Boolean = true,
+    val aiToolAccessEnabled: Boolean = true,
     // Avatar & Display customization
     val avatarFallbackStyle: String = "Portrait",
     val avatarScanlinesEnabled: Boolean = true,
@@ -125,6 +126,7 @@ class HydraPreferences(context: Context) {
         historyMessageLimit = prefs.getInt("history_msg_limit", 10),
         trimHistoryCodeBlocks = prefs.getBoolean("trim_history_code", true),
         autoFailoverOnRateLimit = prefs.getBoolean("auto_failover_ratelimit", true),
+        aiToolAccessEnabled = prefs.getBoolean("ai_tool_access_enabled", true),
         avatarFallbackStyle = prefs.getString("avatar_fallback_style", "Portrait") ?: "Portrait",
         avatarScanlinesEnabled = prefs.getBoolean("avatar_scanlines", true),
         avatarLipSyncIntensity = prefs.getFloat("avatar_lipsync_intensity", 1.0f),
@@ -179,6 +181,7 @@ class HydraPreferences(context: Context) {
             .putInt("history_msg_limit", next.historyMessageLimit)
             .putBoolean("trim_history_code", next.trimHistoryCodeBlocks)
             .putBoolean("auto_failover_ratelimit", next.autoFailoverOnRateLimit)
+            .putBoolean("ai_tool_access_enabled", next.aiToolAccessEnabled)
             .putString("avatar_fallback_style", next.avatarFallbackStyle)
             .putBoolean("avatar_scanlines", next.avatarScanlinesEnabled)
             .putFloat("avatar_lipsync_intensity", next.avatarLipSyncIntensity)

@@ -128,10 +128,13 @@ fun ChatVoiceScreen(
     soulToneName: String = "Engineer",
     reasoningMode: String = "Deep Think",
     ragAutoInjectEnabled: Boolean = true,
+    aiToolAccessEnabled: Boolean = true,
+    chatFontScale: Float = 1.0f,
     queuedPromptsCount: Int = 0,
     onCycleSoulTone: () -> Unit = {},
     onCycleReasoningMode: () -> Unit = {},
     onToggleRagAutoInject: () -> Unit = {},
+    onToggleAiToolAccess: () -> Unit = {},
     onStopGenerating: () -> Unit = {},
     onClearQueue: () -> Unit = {},
     onCopyMessage: (String) -> Unit = {},
@@ -357,6 +360,7 @@ fun ChatVoiceScreen(
                 ChatMessageBubble(
                     message = msg,
                     showRegenerate = isLastAssistant && !isGenerating,
+                    fontScale = chatFontScale,
                     onSpeak = { onSpeakMessage(msg.content) },
                     onCopy = { onCopyMessage(msg.content) },
                     onRegenerate = onRegenerateLast
@@ -388,7 +392,10 @@ fun ChatVoiceScreen(
                             }
                             Text(
                                 text = streamingReply,
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontSize = (14f * chatFontScale).sp,
+                                    lineHeight = (20f * chatFontScale).sp
+                                ),
                                 color = TextPrimary
                             )
                         }
@@ -522,6 +529,22 @@ fun ChatVoiceScreen(
                     fontFamily = JetBrainsMono,
                     fontSize = 11.sp,
                     color = if (ragAutoInjectEnabled) AccentCyan else TextSecondary
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (aiToolAccessEnabled) AccentEmerald.copy(alpha = 0.18f) else OledSurface)
+                    .border(1.dp, if (aiToolAccessEnabled) AccentEmerald else OledBorder, RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggleAiToolAccess)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("chat_tools_toggle_chip")
+            ) {
+                Text(
+                    text = if (aiToolAccessEnabled) "TOOLS ON" else "TOOLS OFF",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    color = if (aiToolAccessEnabled) AccentEmerald else TextSecondary
                 )
             }
             Box(
@@ -822,6 +845,7 @@ fun ChatVoiceScreen(
 private fun ChatMessageBubble(
     message: ChatMessageEntity,
     showRegenerate: Boolean,
+    fontScale: Float = 1.0f,
     onSpeak: () -> Unit,
     onCopy: () -> Unit,
     onRegenerate: () -> Unit
@@ -941,7 +965,10 @@ private fun ChatMessageBubble(
 
                 Text(
                     text = message.content,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = (14f * fontScale).sp,
+                        lineHeight = (20f * fontScale).sp
+                    ),
                     color = TextPrimary
                 )
 

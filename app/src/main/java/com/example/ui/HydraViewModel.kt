@@ -21,6 +21,8 @@ import java.security.MessageDigest
 import java.util.Locale
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.AgentToolCall
+import com.example.core.AgentToolExecutor
 import com.example.core.AiRepository
 import com.example.core.AstSymbolExtractor
 import com.example.core.BrainBm25Retriever
@@ -609,57 +611,137 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                val reply = if (requestedProvider != CloudProvider.GEMINI_FIREBASE && attachment == null) {
-                    _taskStage.value = "2/3 Streaming ${requestedProvider.displayName} (Vault HTTPS)"
-                    val sysPrompt = buildString {
-                        append("You are ${activeBot.name} inside HYDRA.EXE. ${tone.toPromptTag()}. ")
-                        append("Keep answers concise, accurate, and practical.")
-                        if (bm25Hits.isNotEmpty()) {
-                            append("\n\nRelevant Memory:\n")
-                            bm25Hits.forEach { append("- $it\n") }
-                        }
-                    }
-                    multiCloudClient.streamReply(
-                        requestedProvider = requestedProvider,
-                        allowOpenRouterFallback = currentSettings.openRouterFailoverEnabled && currentSettings.autoFailoverOnRateLimit,
-                        prompt = text,
-                        history = priorHistory,
-                        systemPrompt = sysPrompt,
-                        historyLimit = currentSettings.historyMessageLimit,
-                        trimCodeBlocks = currentSettings.trimHistoryCodeBlocks,
-                        streamThrottleMs = currentSettings.streamThrottleMs,
-                        onPartialText = { partial ->
-                            _streamingReply.value = partial
-                            feedLiveTts(partial, flushAll = false)
-                        }
-                    )
+                val toolDirectives = if (currentSettings.aiToolAccessEnabled) {
+                    AgentToolExecutor.SYSTEM_TOOLS_PROMPT
                 } else {
-                    _taskStage.value = when {
+                    ""
+                }
+
+                suspend fun runSingleTurn(
+                    turnPrompt: String,
+                    turnHistory: List<Pair<String, String>>,
+                    turnAttachment: PendingChatAttachment?,
+                    includeTools: Boolean
+                ): com.example.core.AiResponse {
+                    val activeDirectives = if (includeTools) toolDirectives else ""
+                    return if (requestedProvider != CloudProvider.GEMINI_FIREBASE && turnAttachment == null) {
+                        val sysPrompt = buildString {
+                            append("You are ${activeBot.name} inside HYDRA.EXE. ${tone.toPromptTag()}. ")
+                            append("Keep answers concise, accurate, and practical.")
+                            if (activeDirectives.isNotBlank()) {
+                                append("\n\n")
+                                append(activeDirectives)
+                            }
+                            if (bm25Hits.isNotEmpty()) {
+                                append("\n\nRelevant Memory:\n")
+                                bm25Hits.forEach { append("- $it\n") }
+                            }
+                        }
+                        multiCloudClient.streamReply(
+                            requestedProvider = requestedProvider,
+                            allowOpenRouterFallback = currentSettings.openRouterFailoverEnabled && currentSettings.autoFailoverOnRateLimit,
+                            prompt = turnPrompt,
+                            history = turnHistory,
+                            systemPrompt = sysPrompt,
+                            historyLimit = currentSettings.historyMessageLimit,
+                            trimCodeBlocks = currentSettings.trimHistoryCodeBlocks,
+                            streamThrottleMs = currentSettings.streamThrottleMs,
+                            onPartialText = { partial ->
+                                val cleanPartial = AgentToolExecutor.stripToolTags(partial)
+                                _streamingReply.value = cleanPartial
+                                feedLiveTts(cleanPartial, flushAll = false)
+                            }
+                        )
+                    } else {
+                        aiRepo.generateReplyStream(
+                            prompt = turnPrompt,
+                            history = turnHistory,
+                            activeBotName = activeBot.name,
+                            slashCommand = slash,
+                            gotchaCount = gotchaCount,
+                            activeSkillPlaybooks = activePlaybooks,
+                            retrievedMemories = bm25Hits,
+                            soulTone = tone,
+                            reasoningMode = currentSettings.reasoningMode,
+                            attachment = turnAttachment,
+                            historyLimit = currentSettings.historyMessageLimit,
+                            trimHistoryCodeBlocks = currentSettings.trimHistoryCodeBlocks,
+                            streamThrottleMs = currentSettings.streamThrottleMs,
+                            allowFailover = currentSettings.autoFailoverOnRateLimit,
+                            extraSystemDirectives = activeDirectives,
+                            onPartialText = { partial ->
+                                val cleanPartial = AgentToolExecutor.stripToolTags(partial)
+                                _streamingReply.value = cleanPartial
+                                feedLiveTts(cleanPartial, flushAll = false)
+                            }
+                        )
+                    }
+                }
+
+                _taskStage.value = if (requestedProvider != CloudProvider.GEMINI_FIREBASE && attachment == null) {
+                    "2/3 Streaming ${requestedProvider.displayName} (Vault HTTPS)"
+                } else {
+                    when {
                         attachment != null -> "2/3 Sending ${attachment.kindLabel.lowercase()} + prompt to Gemini"
                         bm25Hits.isNotEmpty() -> "2/3 Streaming Gemini (${currentSettings.reasoningMode} • ${bm25Hits.size} BM25)"
                         else -> "2/3 Streaming Gemini (${currentSettings.reasoningMode})"
                     }
-                    aiRepo.generateReplyStream(
-                        prompt = text,
-                        history = priorHistory,
-                        activeBotName = activeBot.name,
-                        slashCommand = slash,
-                        gotchaCount = gotchaCount,
-                        activeSkillPlaybooks = activePlaybooks,
-                        retrievedMemories = bm25Hits,
-                        soulTone = tone,
-                        reasoningMode = currentSettings.reasoningMode,
-                        attachment = attachment,
-                        historyLimit = currentSettings.historyMessageLimit,
-                        trimHistoryCodeBlocks = currentSettings.trimHistoryCodeBlocks,
-                        streamThrottleMs = currentSettings.streamThrottleMs,
-                        allowFailover = currentSettings.autoFailoverOnRateLimit,
-                        onPartialText = { partial ->
-                            _streamingReply.value = partial
-                            feedLiveTts(partial, flushAll = false)
-                        }
-                    )
                 }
+
+                var reply = runSingleTurn(text, priorHistory, attachment, includeTools = currentSettings.aiToolAccessEnabled)
+                var totalTokens = reply.tokenCount
+                val executedToolSummaries = mutableListOf<String>()
+                var toolHistory = priorHistory
+                var currentUserTurn = text
+
+                if (currentSettings.aiToolAccessEnabled) {
+                    var round = 0
+                    while (round < 2) {
+                        val toolCalls = AgentToolExecutor.parseToolCalls(reply.text)
+                        if (toolCalls.isEmpty()) break
+                        round++
+                        _taskStage.value = "Running ${toolCalls.size} tool(s) (step $round)..."
+                        _streamingReply.value = ""
+                        val resultsBlock = buildString {
+                            appendLine("[TOOL EXECUTION RESULTS — Round $round]")
+                            toolCalls.forEach { call ->
+                                val (toolLabel, toolOutput) = executeAgentTool(call, settings.value)
+                                executedToolSummaries.add("• $toolLabel -> ${toolOutput.lineSequence().firstOrNull().orEmpty().take(120)}")
+                                appendLine("--- $toolLabel ---")
+                                appendLine(toolOutput)
+                            }
+                            appendLine("[END TOOL RESULTS]")
+                            append("Summarize what you ran and answer the user directly using the real results above. Do not repeat raw [[TOOL:...]] tags unless another action is strictly needed.")
+                        }
+                        toolHistory = toolHistory + ("user" to currentUserTurn) + ("model" to reply.text)
+                        currentUserTurn = resultsBlock
+                        _taskStage.value = "2/3 Synthesizing tool results..."
+                        reply = runSingleTurn(
+                            turnPrompt = resultsBlock,
+                            turnHistory = toolHistory,
+                            turnAttachment = null,
+                            includeTools = round < 2
+                        )
+                        totalTokens += reply.tokenCount
+                    }
+                }
+
+                val cleanReplyText = AgentToolExecutor.stripToolTags(reply.text).ifBlank {
+                    if (executedToolSummaries.isNotEmpty()) {
+                        "Executed:\n" + executedToolSummaries.joinToString("\n")
+                    } else {
+                        reply.text
+                    }
+                }
+                val finalTrace = buildString {
+                    if (executedToolSummaries.isNotEmpty()) {
+                        appendLine("Executed AI Tools (${executedToolSummaries.size}):")
+                        executedToolSummaries.forEach { appendLine(it) }
+                        appendLine()
+                    }
+                    append(reply.thinkingTrace)
+                }.trim()
+
                 aiLoopBreaker.recordOutcome(text, succeeded = true)
                 _taskStage.value = "3/3 Saving reply & telemetry"
                 _streamingReply.value = ""
@@ -667,11 +749,11 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                     ChatMessageEntity(
                         role = "assistant",
                         senderName = activeBot.name,
-                        content = reply.text,
-                        thinkingTrace = reply.thinkingTrace,
+                        content = cleanReplyText,
+                        thinkingTrace = finalTrace,
                         diffPreview = reply.diffPreview,
                         modelTag = reply.modelTag,
-                        tokenCount = reply.tokenCount,
+                        tokenCount = totalTokens,
                         isSampleNotice = reply.isSampleMode
                     )
                 )
@@ -679,13 +761,13 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                     it.tierType == "Cloud" && it.modelName.contains("Gemini", ignoreCase = true)
                 } ?: waterfallNodes.value.firstOrNull { it.tierType == "Cloud" && it.status == "Active" }
                 if (cloudNode != null) {
-                    repo.updateWaterfallNode(cloudNode.copy(tokensUsed = cloudNode.tokensUsed + reply.tokenCount))
+                    repo.updateWaterfallNode(cloudNode.copy(tokensUsed = cloudNode.tokensUsed + totalTokens))
                 }
                 if (shouldSpeakReply) {
                     if (useLiveStreamTts) {
-                        feedLiveTts(reply.text, flushAll = true)
+                        feedLiveTts(cleanReplyText, flushAll = true)
                     } else {
-                        voiceController.speakWithSettings(reply.text, currentSettings, tone)
+                        voiceController.speakWithSettings(cleanReplyText, currentSettings, tone)
                     }
                 }
             } catch (e: TimeoutCancellationException) {
@@ -733,6 +815,100 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun executeAgentTool(
+        call: AgentToolCall,
+        activeSettings: HydraSettings
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        when (call) {
+            is AgentToolCall.RunTerminal -> {
+                val tel = telemetryMonitor.sample(activeSettings.thermalLimitCelsius)
+                _telemetry.value = tel
+                val quarantined = _quarantineMode.value
+                val res = shellRunner.execute(call.command, quarantined, tel)
+                repo.addTerminalLog(
+                    command = "[AI] ${call.command}",
+                    output = res.output,
+                    exitCode = res.exitCode,
+                    quarantined = quarantined
+                )
+                call.label to "exit=${res.exitCode}\n${res.output.take(1800)}"
+            }
+            is AgentToolCall.SaveBrainMemory -> {
+                repo.addBrainEntry(
+                    bucket = call.bucket,
+                    title = call.title,
+                    content = call.content,
+                    tag = "ai-tool"
+                )
+                call.label to "Saved '${call.title}' to Brain bucket '${call.bucket}'."
+            }
+            is AgentToolCall.OpenScreen -> {
+                val target = when (call.screen.lowercase(Locale.US).trim()) {
+                    "chat", "voice" -> HydraWorkspace.CHAT
+                    "avatar", "stage", "3d" -> HydraWorkspace.AVATAR
+                    "projects", "git", "files" -> HydraWorkspace.PROJECTS
+                    "bots", "agents" -> HydraWorkspace.BOTS
+                    "terminal", "shell", "kali", "proot" -> HydraWorkspace.TERMINAL
+                    "web", "browser" -> HydraWorkspace.WEB_AGENT
+                    "skills", "plugins", "lua" -> HydraWorkspace.SKILLS
+                    "assets", "library" -> HydraWorkspace.ASSETS
+                    "brain", "memory", "rag", "gotchas" -> HydraWorkspace.BRAIN
+                    "dynamic", "tabs", "ui" -> HydraWorkspace.DYNAMIC_TABS
+                    "snapshots", "backup" -> HydraWorkspace.SNAPSHOTS
+                    "settings", "vault", "config" -> HydraWorkspace.SETTINGS
+                    else -> null
+                }
+                if (target != null) {
+                    _activeWorkspace.value = target
+                    call.label to "Navigated to ${target.title}."
+                } else {
+                    call.label to "Unknown screen '${call.screen}'."
+                }
+            }
+            is AgentToolCall.SystemInfo -> {
+                val tel = telemetryMonitor.sample(activeSettings.thermalLimitCelsius)
+                _telemetry.value = tel
+                val info = buildString {
+                    appendLine("RAM: ${tel.ramDisplay} (avail ${String.format(Locale.US, "%.2f", tel.availRamGb)} GB)")
+                    appendLine("Temp: ${tel.tempDisplay}${if (tel.isThermalThrottled) " [THROTTLED]" else ""}")
+                    appendLine("CPU: ${tel.clusterDisplay} (${tel.cpuCores} cores)")
+                    appendLine("Brain UDS: ${udsClient.linkState.label} (${udsClient.configuredSocketName})")
+                    appendLine("Active TTS: ${activeTtsLabel.value}")
+                    appendLine("Sandbox Mode: ${if (_quarantineMode.value) "QUARANTINE" else "WORKSPACE"}")
+                    appendLine("Models Indexed: ${_scannedModels.value.size} | Avatars Indexed: ${_scannedAvatars.value.size}")
+                    appendLine("Vault Secrets: ${vaultEntries.value.size} | Brain Entries: ${brainEntries.value.size}")
+                }.trim()
+                call.label to info
+            }
+            is AgentToolCall.SetTone -> {
+                val matched = SoulToneState.presets.firstOrNull {
+                    it.presetName.equals(call.preset.trim(), ignoreCase = true)
+                }
+                if (matched != null) {
+                    _soulTone.value = matched
+                    call.label to "Tone switched to ${matched.presetName}."
+                } else {
+                    call.label to "Unknown tone '${call.preset}'. Options: ${SoulToneState.presets.joinToString { it.presetName }}"
+                }
+            }
+            is AgentToolCall.SetReasoning -> {
+                val matched = listOf("Fast", "Deep Think", "Agentic").firstOrNull {
+                    it.equals(call.mode.trim(), ignoreCase = true)
+                }
+                if (matched != null) {
+                    prefs.update { it.copy(reasoningMode = matched) }
+                    call.label to "Reasoning mode switched to $matched."
+                } else {
+                    call.label to "Unknown mode '${call.mode}'. Options: Fast, Deep Think, Agentic."
+                }
+            }
+            is AgentToolCall.Speak -> {
+                voiceController.speakWithSettings(call.text, settings.value, _soulTone.value)
+                call.label to "Spoke message via ${activeTtsLabel.value}."
+            }
+        }
+    }
+
     fun stopGenerating() {
         activeStreamJob?.cancel()
         activeStreamJob = null
@@ -754,6 +930,12 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
         val next = !settings.value.ragAutoInjectEnabled
         prefs.update { it.copy(ragAutoInjectEnabled = next) }
         _statusBanner.value = if (next) "@RAG auto-context enabled" else "@RAG auto-context paused"
+    }
+
+    fun toggleAiToolAccess() {
+        val next = !settings.value.aiToolAccessEnabled
+        prefs.update { it.copy(aiToolAccessEnabled = next) }
+        _statusBanner.value = if (next) "AI Terminal & Tool Access enabled" else "AI Terminal & Tool Access paused"
     }
 
     fun copyMessageText(text: String) {

@@ -6,7 +6,7 @@
     <string name="notification_channel_telemetry">Hydra Telemetry Monitor</string>
     <string name="notification_action_stop">STOP</string>
     <string name="home_cd">Return to Command Launcher</string>
-    <string name="splash_title">Hydra.exe</string>
+    <string name="splash_title">HYDRA.EXE</string>
     <string name="splash_tap_to_start">TAP TO START</string>
     <string name="splash_image_cd">Hydra.exe cyber dragon splash artwork</string>
 </resources>

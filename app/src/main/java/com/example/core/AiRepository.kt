@@ -84,6 +84,7 @@ interface AiRepository {
         trimHistoryCodeBlocks: Boolean = true,
         streamThrottleMs: Int = 50,
         allowFailover: Boolean = true,
+        extraSystemDirectives: String = "",
         onPartialText: (String) -> Unit
     ): AiResponse
 }
@@ -192,6 +193,7 @@ class FirebaseAiRepository : AiRepository {
         trimHistoryCodeBlocks: Boolean,
         streamThrottleMs: Int,
         allowFailover: Boolean,
+        extraSystemDirectives: String,
         onPartialText: (String) -> Unit
     ): AiResponse {
         val windowed = history.takeLast(historyLimit.coerceIn(2, 24))
@@ -211,6 +213,10 @@ class FirebaseAiRepository : AiRepository {
             if (retrievedMemories.isNotEmpty()) append(" | BM25 Hits: ${retrievedMemories.size}")
             if (attachment != null) append(" | Attachment: ${attachment.fileName} (${attachment.kindLabel}, ${attachment.sizeDisplay})")
             append("]\n")
+            if (extraSystemDirectives.isNotBlank()) {
+                append(extraSystemDirectives.trim())
+                append("\n\n")
+            }
             if (activeSkillPlaybooks.isNotEmpty()) {
                 append("[Active Skill Playbooks]\n")
                 activeSkillPlaybooks.forEach { append("- $it\n") }

@@ -43,7 +43,7 @@ object TtsHumanizer {
     )
 
     fun prepare(raw: String): String {
-        var text = raw
+        var text = AgentToolExecutor.stripToolTags(raw)
         if (text.isBlank()) return ""
 
         text = text.replace(fencedCodeRegex, " Code snippet omitted. ")
