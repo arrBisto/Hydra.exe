@@ -32,11 +32,22 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.core.configureAppCheck
 import com.example.ui.HydraViewModel
 import com.example.ui.HydraWorkspace
+import android.app.Activity
+import android.view.WindowManager
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalView
 import com.example.ui.screens.AssetLibraryScreen
+import com.example.ui.screens.AvatarStageScreen
 import com.example.ui.screens.BrainMemoryScreen
 import com.example.ui.screens.ChatVoiceScreen
 import com.example.ui.screens.CommandLauncherScreen
 import com.example.ui.screens.CustomBotsScreen
+import com.example.ui.screens.DynamicTabsScreen
 import com.example.ui.screens.ProjectsScreen
 import com.example.ui.screens.SandboxTerminalScreen
 import com.example.ui.screens.SettingsScreen
@@ -46,10 +57,12 @@ import com.example.ui.screens.SplashScreen
 import com.example.ui.screens.SplashWizardScreen
 import com.example.ui.screens.WebAgentScreen
 import com.example.ui.theme.AccentCyan
+import com.example.ui.theme.AccentEmerald
 import com.example.ui.theme.HydraTheme
 import com.example.ui.theme.OledBlack
 import com.example.ui.theme.OledSurfaceElevated
 import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -103,6 +116,20 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
     val nativeLibChecks by vm.nativeLibChecks.collectAsStateWithLifecycle()
     val reaDossier by vm.reaDossier.collectAsStateWithLifecycle()
     val isInspectingRea by vm.isInspectingRea.collectAsStateWithLifecycle()
+    val pendingAttachment by vm.pendingAttachment.collectAsStateWithLifecycle()
+    val soulTone by vm.soulTone.collectAsStateWithLifecycle()
+    val loopBreakerState by vm.loopBreakerState.collectAsStateWithLifecycle()
+    val isImportingToolRag by vm.isImportingToolRag.collectAsStateWithLifecycle()
+    val lipLevel by vm.lipLevel.collectAsStateWithLifecycle()
+    val promptQueue by vm.promptQueue.collectAsStateWithLifecycle()
+    val pendingActionRequest by vm.pendingActionRequest.collectAsStateWithLifecycle()
+    val udsStatus by vm.udsStatus.collectAsStateWithLifecycle()
+    val providerStatuses by vm.providerStatuses.collectAsStateWithLifecycle()
+    val isCheckingKeys by vm.isCheckingKeys.collectAsStateWithLifecycle()
+    val scannedAvatars by vm.scannedAvatars.collectAsStateWithLifecycle()
+    val avatarCrashNotice by vm.avatarCrashNotice.collectAsStateWithLifecycle()
+    val activeDynamicTab by vm.activeDynamicTab.collectAsStateWithLifecycle()
+    val dynamicTabError by vm.dynamicTabError.collectAsStateWithLifecycle()
     val wizardStep by vm.wizardStep.collectAsStateWithLifecycle()
     val wizardLogs by vm.wizardLogs.collectAsStateWithLifecycle()
     val wizardRunning by vm.wizardRunning.collectAsStateWithLifecycle()
@@ -111,6 +138,20 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
     var showSplash by rememberSaveable { mutableStateOf(true) }
     var showWizard by rememberSaveable { mutableStateOf(!settings.wizardCompleted) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val view = LocalView.current
+    val keepScreenOn = settings.keepAwakeEnabled || activeWorkspace == HydraWorkspace.AVATAR
+
+    DisposableEffect(keepScreenOn) {
+        val window = (view.context as? Activity)?.window
+        if (keepScreenOn) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     LaunchedEffect(statusBanner) {
         val msg = statusBanner
@@ -204,7 +245,54 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         onSpeakMessage = vm::speakMessage,
                         onStopSpeaking = vm::stopSpeaking,
                         onClearChat = vm::clearChatHistory,
-                        onAttachMedia = { vm.sendChatPrompt(it) }
+                        pendingAttachment = pendingAttachment,
+                        soulToneName = soulTone.presetName,
+                        reasoningMode = settings.reasoningMode,
+                        ragAutoInjectEnabled = settings.ragAutoInjectEnabled,
+                        queuedPromptsCount = promptQueue.size,
+                        onCycleSoulTone = vm::cycleSoulTone,
+                        onCycleReasoningMode = vm::cycleReasoningMode,
+                        onToggleRagAutoInject = vm::toggleRagAutoInject,
+                        onStopGenerating = vm::stopGenerating,
+                        onClearQueue = vm::clearPromptQueue,
+                        onCopyMessage = vm::copyMessageText,
+                        onRegenerateLast = vm::regenerateLastReply,
+                        onExportChat = vm::exportChatMarkdown,
+                        onAttachUri = vm::attachChatFile,
+                        onClearAttachment = vm::clearPendingAttachment
+                    )
+
+                    HydraWorkspace.AVATAR -> AvatarStageScreen(
+                        avatars = scannedAvatars,
+                        folderLabel = settings.avatarFolderLabel,
+                        selectedAvatarUri = settings.selectedAvatarUri,
+                        selectedAvatarName = settings.selectedAvatarName,
+                        crashNotice = avatarCrashNotice,
+                        lastReplyText = streamingReply.ifBlank {
+                            messages.lastOrNull { it.role != "user" }?.content.orEmpty()
+                        },
+                        isGenerating = isGenerating,
+                        isSpeaking = isSpeaking,
+                        isListening = isListening,
+                        partialTranscript = partialTranscript,
+                        lipLevel = lipLevel,
+                        toneName = soulTone.presetName,
+                        voiceProfile = settings.activeVoiceProfile,
+                        onHomeClick = vm::returnHome,
+                        onScanAvatarFolder = vm::scanAvatarFolder,
+                        onPickSingleAvatar = vm::pickSingleAvatar,
+                        onSelectAvatar = vm::selectAvatar,
+                        onAvatarLoadStarted = vm::onAvatarLoadStarted,
+                        onAvatarLoadFinished = vm::onAvatarLoadFinished,
+                        onDismissCrashNotice = vm::dismissAvatarCrashNotice,
+                        onSendAvatarPrompt = vm::sendAvatarVoicePrompt,
+                        onStartVoiceInput = { vm.startVoiceInput(vm::sendAvatarVoicePrompt) },
+                        onStopVoiceInput = vm::stopVoiceInput,
+                        onStopSpeaking = vm::stopSpeaking,
+                        onSpeakLastReply = {
+                            messages.lastOrNull { it.role != "user" }?.content?.let(vm::speakMessage)
+                        },
+                        onCycleTone = vm::cycleSoulTone
                     )
 
                     HydraWorkspace.PROJECTS -> ProjectsScreen(
@@ -236,9 +324,11 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         kaliWizardState = kaliWizardState,
                         nativeLibChecks = nativeLibChecks,
                         nativeLibDirPath = vm.nativeLibDirPath,
+                        loopBreakerState = loopBreakerState,
                         onHomeClick = vm::returnHome,
                         onSetQuarantineMode = vm::setQuarantineMode,
                         onExecuteCommand = vm::executeSandboxCommand,
+                        onResetLoopBreaker = vm::resetLoopBreaker,
                         onSelectKaliProfile = vm::selectKaliProfile,
                         onStartKaliDownload = vm::startKaliDownloadWizard,
                         onCancelKaliWizard = vm::cancelKaliWizard,
@@ -275,10 +365,12 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
 
                     HydraWorkspace.BRAIN -> BrainMemoryScreen(
                         entries = brainEntries,
+                        isImportingToolRag = isImportingToolRag,
                         onHomeClick = vm::returnHome,
                         onAddEntry = vm::addBrainEntry,
                         onDeleteEntry = vm::deleteBrainEntry,
-                        onRunSleepConsolidation = vm::runSleepConsolidation
+                        onRunSleepConsolidation = vm::runSleepConsolidation,
+                        onImportToolRagJsonl = vm::importToolRagJsonl
                     )
 
                     HydraWorkspace.SNAPSHOTS -> SnapshotsScreen(
@@ -286,6 +378,14 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         onHomeClick = vm::returnHome,
                         onCreateSnapshot = vm::createManualSnapshot,
                         onRestoreSnapshot = vm::restoreSnapshotNotice
+                    )
+
+                    HydraWorkspace.DYNAMIC_TABS -> DynamicTabsScreen(
+                        activeSchema = activeDynamicTab,
+                        errorMessage = dynamicTabError,
+                        onHomeClick = vm::returnHome,
+                        onApplyJson = vm::applyDynamicTabJson,
+                        onExecuteAction = vm::executeDynamicTabAction
                     )
 
                     HydraWorkspace.SETTINGS -> SettingsScreen(
@@ -307,7 +407,12 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                         onReplayWizard = { showWizard = true },
                         onBuildBrainpack = vm::buildBrainpackExport,
                         onImportBrainpack = vm::importBrainpack,
-                        onShowMessage = vm::showBanner
+                        onShowMessage = vm::showBanner,
+                        udsStatus = udsStatus,
+                        onProbeBrainUds = vm::probeBrainUds,
+                        providerStatuses = providerStatuses,
+                        isCheckingKeys = isCheckingKeys,
+                        onCheckVaultKeys = vm::checkVaultKeys
                     )
                     }
                 }
@@ -325,6 +430,33 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
                 containerColor = OledSurfaceElevated,
                 contentColor = TextPrimary,
                 actionColor = AccentCyan
+            )
+        }
+        val actionReq = pendingActionRequest
+        if (actionReq != null) {
+            AlertDialog(
+                onDismissRequest = vm::denyActionRequest,
+                containerColor = OledSurfaceElevated,
+                title = { Text("Approve Brain Action?", color = TextPrimary) },
+                text = {
+                    Text(
+                        "Type: ${actionReq.actionType}\nTarget: ${actionReq.target.ifBlank { "sandbox" }}\n\n${actionReq.detail}",
+                        color = TextSecondary
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = vm::approveActionRequest,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = OledBlack)
+                    ) {
+                        Text("Approve")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = vm::denyActionRequest) {
+                        Text("Deny", color = AccentCyan)
+                    }
+                }
             )
         }
     }

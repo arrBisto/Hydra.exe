@@ -232,7 +232,7 @@ fun CommandLauncherScreen(
                             letterSpacing = 1.sp
                         )
                         Text(
-                            text = "10 Full-Screen Workspaces",
+                            text = "12 Full-Screen Workspaces",
                             style = MaterialTheme.typography.titleMedium,
                             color = TextPrimary
                         )

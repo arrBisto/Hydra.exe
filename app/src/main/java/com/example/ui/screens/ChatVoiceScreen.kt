@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
@@ -42,14 +43,21 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -73,11 +81,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.core.PendingChatAttachment
 import com.example.data.db.ChatMessageEntity
 import com.example.ui.components.FirebaseNoticeBanner
 import com.example.ui.components.MonoBadge
 import com.example.ui.components.OledCard
 import com.example.ui.components.WorkspaceTopBar
+import com.example.ui.theme.AccentAmber
 import com.example.ui.theme.AccentCyan
 import com.example.ui.theme.AccentEmerald
 import com.example.ui.theme.JetBrainsMono
@@ -114,12 +124,27 @@ fun ChatVoiceScreen(
     onSpeakMessage: (String) -> Unit,
     onStopSpeaking: () -> Unit,
     onClearChat: () -> Unit,
-    onAttachMedia: (String) -> Unit
+    pendingAttachment: PendingChatAttachment? = null,
+    soulToneName: String = "Engineer",
+    reasoningMode: String = "Deep Think",
+    ragAutoInjectEnabled: Boolean = true,
+    queuedPromptsCount: Int = 0,
+    onCycleSoulTone: () -> Unit = {},
+    onCycleReasoningMode: () -> Unit = {},
+    onToggleRagAutoInject: () -> Unit = {},
+    onStopGenerating: () -> Unit = {},
+    onClearQueue: () -> Unit = {},
+    onCopyMessage: (String) -> Unit = {},
+    onRegenerateLast: () -> Unit = {},
+    onExportChat: () -> Unit = {},
+    onAttachUri: (Uri, Boolean) -> Unit,
+    onClearAttachment: () -> Unit
 ) {
     BackHandler(onBack = onHomeClick)
 
     val context = LocalContext.current
     var draft by remember { mutableStateOf("") }
+    var showAttachMenu by remember { mutableStateOf(false) }
     var localVoiceNotice by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
 
@@ -132,7 +157,15 @@ fun ChatVoiceScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            onAttachMedia("Attached media: ${uri.lastPathSegment ?: "image"}")
+            onAttachUri(uri, true)
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onAttachUri(uri, false)
         }
     }
 
@@ -213,6 +246,12 @@ fun ChatVoiceScreen(
                         ) {
                             Icon(Icons.Rounded.Stop, contentDescription = "Stop voice", tint = StatusDanger)
                         }
+                    }
+                    IconButton(
+                        onClick = onExportChat,
+                        modifier = Modifier.testTag("export_chat_button")
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = "Export conversation", tint = TextSecondary)
                     }
                     IconButton(
                         onClick = onClearChat,
@@ -314,9 +353,13 @@ fun ChatVoiceScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             items(messages, key = { it.id }) { msg ->
+                val isLastAssistant = msg.role != "user" && msg.id == messages.lastOrNull()?.id
                 ChatMessageBubble(
                     message = msg,
-                    onSpeak = { onSpeakMessage(msg.content) }
+                    showRegenerate = isLastAssistant && !isGenerating,
+                    onSpeak = { onSpeakMessage(msg.content) },
+                    onCopy = { onCopyMessage(msg.content) },
+                    onRegenerate = onRegenerateLast
                 )
             }
             if (streamingReply.isNotBlank()) {
@@ -410,7 +453,38 @@ fun ChatVoiceScreen(
             }
         }
 
-        // Quick slash/mention bar
+        // Prompt queue banner when user queues prompts while streaming
+        AnimatedVisibility(visible = queuedPromptsCount > 0) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(AccentAmber.copy(alpha = 0.14f))
+                    .border(1.dp, AccentAmber.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                    .clickable(onClick = onClearQueue)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "$queuedPromptsCount prompt(s) queued — sends automatically when reply finishes",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 10.sp,
+                    color = AccentAmber,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "CLEAR",
+                    fontFamily = JetBrainsMono,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.sp,
+                    color = TextPrimary
+                )
+            }
+        }
+
+        // Quick slash/mention bar + Reasoning Mode + @RAG + 6D SoulTone preset cycle
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -418,21 +492,133 @@ fun ChatVoiceScreen(
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            listOf("/status", "/gotchas", "/diff", "/compact", "@chief", "@coder").forEach { chip ->
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(AccentAmber.copy(alpha = 0.14f))
+                    .border(1.dp, AccentAmber.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                    .clickable(onClick = onCycleReasoningMode)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("chat_reasoning_mode_chip")
+            ) {
+                Text(
+                    text = "Mode: $reasoningMode",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    color = AccentAmber
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (ragAutoInjectEnabled) AccentCyan.copy(alpha = 0.18f) else OledSurface)
+                    .border(1.dp, if (ragAutoInjectEnabled) AccentCyan else OledBorder, RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggleRagAutoInject)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("chat_rag_toggle_chip")
+            ) {
+                Text(
+                    text = if (ragAutoInjectEnabled) "@RAG ON" else "@RAG OFF",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    color = if (ragAutoInjectEnabled) AccentCyan else TextSecondary
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(AccentEmerald.copy(alpha = 0.14f))
+                    .border(1.dp, AccentEmerald.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                    .clickable(onClick = onCycleSoulTone)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("chat_tone_preset_chip")
+            ) {
+                Text(
+                    text = "Tone: $soulToneName",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    color = AccentEmerald
+                )
+            }
+            listOf("/calc ", "/status", "/gotchas", "/diff", "/compact", "@chief", "@coder").forEach { chip ->
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .background(OledSurface)
                         .border(1.dp, AccentCyan.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                        .clickable { draft = "$chip " }
+                        .clickable { draft = if (chip.endsWith(" ")) chip else "$chip " }
                         .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
                     Text(
-                        text = chip,
+                        text = chip.trim(),
                         fontFamily = JetBrainsMono,
                         fontSize = 11.sp,
                         color = AccentCyan
                     )
+                }
+            }
+        }
+
+        // Staged file/photo attachment preview chip
+        AnimatedVisibility(visible = pendingAttachment != null) {
+            if (pendingAttachment != null) {
+                val badgeColor = when (pendingAttachment.kindLabel) {
+                    "IMAGE" -> AccentCyan
+                    "PDF" -> AccentAmber
+                    else -> AccentEmerald
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(OledSurfaceElevated)
+                        .border(1.dp, badgeColor.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("chat_pending_attachment_chip"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (pendingAttachment.kindLabel == "IMAGE") {
+                            Icons.Rounded.Image
+                        } else {
+                            Icons.Rounded.InsertDriveFile
+                        },
+                        contentDescription = null,
+                        tint = badgeColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = pendingAttachment.fileName,
+                            fontFamily = JetBrainsMono,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "${pendingAttachment.kindLabel} • ${pendingAttachment.sizeDisplay}" +
+                                if (pendingAttachment.truncated) " • truncated" else "",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 9.sp,
+                            color = badgeColor
+                        )
+                    }
+                    IconButton(
+                        onClick = onClearAttachment,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .testTag("chat_clear_attachment_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Remove attachment",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }
@@ -449,22 +635,74 @@ fun ChatVoiceScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(OledSurfaceElevated)
-                    .border(1.dp, OledBorder, RoundedCornerShape(12.dp))
-                    .clickable {
-                        photoPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            Box {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            if (pendingAttachment != null) AccentCyan.copy(alpha = 0.2f) else OledSurfaceElevated
                         )
-                    }
-                    .testTag("chat_attach_button"),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Attach media", tint = TextPrimary, modifier = Modifier.size(20.dp))
+                        .border(
+                            1.dp,
+                            if (pendingAttachment != null) AccentCyan else OledBorder,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .clickable { showAttachMenu = true }
+                        .testTag("chat_attach_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "Attach photo or file",
+                        tint = if (pendingAttachment != null) AccentCyan else TextPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = showAttachMenu,
+                    onDismissRequest = { showAttachMenu = false },
+                    modifier = Modifier
+                        .background(OledSurfaceElevated)
+                        .border(1.dp, OledBorder, RoundedCornerShape(8.dp))
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text("Photo / Image", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                Text("Sent directly to Gemini Vision", color = TextSecondary, fontSize = 10.sp)
+                            }
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Image, contentDescription = null, tint = AccentCyan)
+                        },
+                        onClick = {
+                            showAttachMenu = false
+                            photoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        modifier = Modifier.testTag("chat_attach_photo_option")
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text("File (Code, PDF, Binary)", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                Text("Reads text/PDF or runs REA triage", color = TextSecondary, fontSize = 10.sp)
+                            }
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.InsertDriveFile, contentDescription = null, tint = AccentEmerald)
+                        },
+                        onClick = {
+                            showAttachMenu = false
+                            filePicker.launch(arrayOf("*/*"))
+                        },
+                        modifier = Modifier.testTag("chat_attach_file_option")
+                    )
+                }
             }
 
             OutlinedTextField(
@@ -525,28 +763,56 @@ fun ChatVoiceScreen(
                 )
             }
 
-            Box(
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (draft.isNotBlank() && !isGenerating) AccentCyan else OledSurfaceElevated)
-                    .clickable {
-                        if (draft.isNotBlank() && !isGenerating) {
-                            val prompt = draft
-                            draft = ""
-                            onSendPrompt(prompt)
+            val hasDraft = draft.isNotBlank() || pendingAttachment != null
+            if (isGenerating && !hasDraft) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(StatusDanger.copy(alpha = 0.22f))
+                        .border(1.dp, StatusDanger, RoundedCornerShape(12.dp))
+                        .clickable(onClick = onStopGenerating)
+                        .testTag("chat_stop_stream_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Stop,
+                        contentDescription = "Stop generating",
+                        tint = StatusDanger,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            when {
+                                hasDraft && isGenerating -> AccentAmber
+                                hasDraft -> AccentCyan
+                                else -> OledSurfaceElevated
+                            }
+                        )
+                        .clickable {
+                            if (hasDraft) {
+                                val prompt = draft
+                                draft = ""
+                                onSendPrompt(prompt)
+                            }
                         }
-                    }
-                    .testTag("chat_send_button"),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Send,
-                    contentDescription = "Send message",
-                    tint = if (draft.isNotBlank() && !isGenerating) OledBlack else TextSecondary,
-                    modifier = Modifier.size(19.dp)
-                )
+                        .testTag("chat_send_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = if (isGenerating) "Queue message" else "Send message",
+                        tint = if (hasDraft) OledBlack else TextSecondary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
             }
         }
     }
@@ -555,7 +821,10 @@ fun ChatVoiceScreen(
 @Composable
 private fun ChatMessageBubble(
     message: ChatMessageEntity,
-    onSpeak: () -> Unit
+    showRegenerate: Boolean,
+    onSpeak: () -> Unit,
+    onCopy: () -> Unit,
+    onRegenerate: () -> Unit
 ) {
     val isUser = message.role == "user"
     var showTrace by remember { mutableStateOf(false) }
@@ -591,13 +860,31 @@ private fun ChatMessageBubble(
                             MonoBadge("SAMPLE", AccentCyan)
                         }
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = "${message.tokenCount} tok",
                             fontFamily = JetBrainsMono,
                             fontSize = 10.sp,
                             color = TextSecondary
                         )
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "Copy message",
+                            tint = TextSecondary,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable(onClick = onCopy)
+                        )
+                        if (showRegenerate) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Regenerate reply",
+                                tint = AccentAmber,
+                                modifier = Modifier
+                                    .size(17.dp)
+                                    .clickable(onClick = onRegenerate)
+                            )
+                        }
                         if (!isUser) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.VolumeUp,

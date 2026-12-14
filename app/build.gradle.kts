@@ -68,6 +68,11 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
+  }
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
@@ -119,6 +124,9 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.commons.compress)
   implementation(libs.tukaani.xz)
+  implementation(libs.filament.android)
+  implementation(libs.filament.utils.android)
+  implementation(libs.gltfio.android)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)

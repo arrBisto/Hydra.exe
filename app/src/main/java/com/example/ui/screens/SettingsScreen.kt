@@ -62,7 +62,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.horizontalScroll
+import com.example.core.BrainUdsStatus
+import com.example.core.CloudProvider
 import com.example.core.HydraSettings
+import com.example.core.ProviderKeyStatus
 import com.example.core.ScannedModel
 import com.example.data.db.VaultEntryEntity
 import com.example.data.db.WaterfallNodeEntity
@@ -102,7 +106,12 @@ fun SettingsScreen(
     onReplayWizard: () -> Unit,
     onBuildBrainpack: suspend () -> String,
     onImportBrainpack: (String) -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    udsStatus: BrainUdsStatus? = null,
+    onProbeBrainUds: () -> Unit = {},
+    providerStatuses: List<ProviderKeyStatus> = emptyList(),
+    isCheckingKeys: Boolean = false,
+    onCheckVaultKeys: () -> Unit = {}
 ) {
     BackHandler(onBack = onHomeClick)
 
@@ -349,6 +358,12 @@ fun SettingsScreen(
                         checked = settings.telemetryServiceRunning,
                         onCheckedChange = onToggleTelemetryService
                     )
+                    SettingToggleRow(
+                        title = "Keep Awake (Wake Lock)",
+                        description = "Holds partial CPU wake lock & keeps screen on during long Kali downloads or Brain tasks.",
+                        checked = settings.keepAwakeEnabled,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(keepAwakeEnabled = v) } }
+                    )
 
                     Column {
                         Text(
@@ -489,6 +504,106 @@ fun SettingsScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // Inference Provider & Brain UDS Controls
+            OledCard(borderColor = AccentCyan.copy(alpha = 0.35f)) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Cloud Router & Brain UDS", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                    Text(
+                        "Default Gemini uses keyless Firebase AI Logic. Other providers stream via HTTPS using keys sealed in your Vault above.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        CloudProvider.entries.forEach { provider ->
+                            val selected = settings.selectedCloudProvider.equals(provider.displayName, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) AccentCyan.copy(alpha = 0.2f) else OledSurfaceElevated)
+                                    .border(1.dp, if (selected) AccentCyan else OledBorder, RoundedCornerShape(8.dp))
+                                    .clickable { onUpdateSettings { it.copy(selectedCloudProvider = provider.displayName) } }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    provider.displayName,
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 10.sp,
+                                    color = if (selected) AccentCyan else TextSecondary
+                                )
+                            }
+                        }
+                    }
+                    SettingToggleRow(
+                        title = "OpenRouter Auto-Fallback",
+                        description = "Routes missing provider keys through OPENROUTER_API_KEY automatically.",
+                        checked = settings.openRouterFailoverEnabled,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(openRouterFailoverEnabled = v) } }
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onCheckVaultKeys,
+                            enabled = !isCheckingKeys,
+                            modifier = Modifier.weight(1f).testTag("settings_check_keys_button")
+                        ) {
+                            Text(if (isCheckingKeys) "Checking..." else "Check Vault Keys", fontSize = 11.sp, color = AccentAmber)
+                        }
+                        OutlinedButton(
+                            onClick = onProbeBrainUds,
+                            modifier = Modifier.weight(1f).testTag("settings_probe_uds_button")
+                        ) {
+                            Text("Probe Brain UDS", fontSize = 11.sp, color = AccentEmerald)
+                        }
+                    }
+                    if (udsStatus != null) {
+                        Text(
+                            text = "UDS ${udsStatus.linkState.label}: ${udsStatus.detail}",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.sp,
+                            color = if (udsStatus.reachable) AccentEmerald else TextSecondary
+                        )
+                    }
+                    providerStatuses.forEach { status ->
+                        val color = when (status.stateLabel) {
+                            "ACTIVE" -> AccentEmerald
+                            "FALLBACK" -> AccentAmber
+                            "ERROR" -> AccentAmber
+                            else -> TextSecondary
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "${status.provider.displayName}: ${status.detail}",
+                                fontFamily = JetBrainsMono,
+                                fontSize = 9.sp,
+                                color = TextSecondary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MonoBadge(status.stateLabel, color)
+                        }
+                    }
+                    SettingToggleRow(
+                        title = "Auto-Launch Local Brain UDS",
+                        description = "Marks liblilith_brain.so for automatic startup when bundled in future builds.",
+                        checked = settings.autoLaunchBrain,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(autoLaunchBrain = v) } }
+                    )
                 }
             }
 

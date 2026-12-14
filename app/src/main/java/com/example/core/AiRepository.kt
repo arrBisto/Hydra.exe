@@ -1,7 +1,9 @@
 package com.example.core
 
+import android.graphics.Bitmap
 import android.util.Log
 import com.google.firebase.Firebase
+import java.util.Locale
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
@@ -45,6 +47,24 @@ data class AiResponse(
     val isSampleMode: Boolean = false
 )
 
+data class PendingChatAttachment(
+    val fileName: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val kindLabel: String,
+    val textContent: String? = null,
+    val inlineBytes: ByteArray? = null,
+    val bitmap: Bitmap? = null,
+    val truncated: Boolean = false
+) {
+    val sizeDisplay: String
+        get() = when {
+            sizeBytes >= 1024L * 1024L -> String.format(Locale.US, "%.2f MB", sizeBytes / (1024.0 * 1024.0))
+            sizeBytes >= 1024L -> String.format(Locale.US, "%.1f KB", sizeBytes / 1024.0)
+            else -> "$sizeBytes B"
+        }
+}
+
 /**
  * Pluggable AI gateway interface.
  * Currently backed by [FirebaseAiRepository] for the Gemini cloud slot;
@@ -59,6 +79,10 @@ interface AiRepository {
         slashCommand: String? = null,
         gotchaCount: Int = 0,
         activeSkillPlaybooks: List<String> = emptyList(),
+        retrievedMemories: List<String> = emptyList(),
+        soulTone: SoulToneState = SoulToneState(),
+        reasoningMode: String = "Deep Think",
+        attachment: PendingChatAttachment? = null,
         onPartialText: (String) -> Unit
     ): AiResponse
 }
@@ -87,13 +111,21 @@ class FirebaseAiRepository : AiRepository {
             systemInstruction = sharedSystemInstruction
         )
 
-    private val primaryModel by lazy {
-        // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL with HTTP 400; LOW minimizes latency safely.
-        createModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
+    private val fastModel by lazy {
+        createModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
     }
 
-    private val fallbackModel by lazy {
-        createModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
+    private val deepModel by lazy {
+        // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL with HTTP 400; MEDIUM balances speed & reasoning.
+        createModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.MEDIUM)
+    }
+
+    private val agenticModel by lazy {
+        createModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.HIGH)
+    }
+
+    private val lowFailoverModel by lazy {
+        createModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
@@ -112,27 +144,35 @@ class FirebaseAiRepository : AiRepository {
     }
 
     private suspend fun <T> runWithFallback(
+        reasoningMode: String,
         block: suspend (model: GenerativeModel, modelLabel: String) -> T
     ): T {
+        val (primary, primaryLabel, fallback, fallbackLabel) = when (reasoningMode) {
+            "Fast" -> Quad(fastModel, "gemini-3.5-flash-lite (Fast)", lowFailoverModel, "gemini-4-hydrogen (Low)")
+            "Agentic" -> Quad(agenticModel, "gemini-4-hydrogen (Agentic)", fastModel, "gemini-3.5-flash-lite (Fallback)")
+            else -> Quad(deepModel, "gemini-4-hydrogen (Deep)", fastModel, "gemini-3.5-flash-lite (Fallback)")
+        }
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) {
-                block(primaryModel, "gemini-4-hydrogen")
+                block(primary, primaryLabel)
             }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
+            Log.w(TAG, "Primary model $primaryLabel timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary model hit transient error; failing over to gemini-3.5-flash-lite", e)
+            Log.w(TAG, "Primary model $primaryLabel hit transient error; failing over to $fallbackLabel", e)
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) {
-            block(fallbackModel, "gemini-3.5-flash-lite")
+            block(fallback, fallbackLabel)
         }
     }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     override suspend fun generateReplyStream(
         prompt: String,
@@ -141,6 +181,10 @@ class FirebaseAiRepository : AiRepository {
         slashCommand: String?,
         gotchaCount: Int,
         activeSkillPlaybooks: List<String>,
+        retrievedMemories: List<String>,
+        soulTone: SoulToneState,
+        reasoningMode: String,
+        attachment: PendingChatAttachment?,
         onPartialText: (String) -> Unit
     ): AiResponse {
         val chatHistory = history.takeLast(12).map { (role, text) ->
@@ -148,27 +192,54 @@ class FirebaseAiRepository : AiRepository {
         }
 
         val enrichedPrompt = buildString {
-            append("[Active bot: $activeBotName | Pinned Gotchas: $gotchaCount")
+            append("[Active bot: $activeBotName | Mode: $reasoningMode | Pinned Gotchas: $gotchaCount | ${soulTone.toPromptTag()}")
             if (!slashCommand.isNullOrBlank()) append(" | Command: $slashCommand")
             if (activeSkillPlaybooks.isNotEmpty()) append(" | Active Playbooks: ${activeSkillPlaybooks.size}")
+            if (retrievedMemories.isNotEmpty()) append(" | BM25 Hits: ${retrievedMemories.size}")
+            if (attachment != null) append(" | Attachment: ${attachment.fileName} (${attachment.kindLabel}, ${attachment.sizeDisplay})")
             append("]\n")
             if (activeSkillPlaybooks.isNotEmpty()) {
                 append("[Active Skill Playbooks]\n")
                 activeSkillPlaybooks.forEach { append("- $it\n") }
                 append("\n")
             }
+            if (retrievedMemories.isNotEmpty()) {
+                append("[Relevant Brain & Tool RAG Context]\n")
+                retrievedMemories.forEach { append("- $it\n") }
+                append("\n")
+            }
+            if (attachment != null && !attachment.textContent.isNullOrBlank()) {
+                append("[Attached File: ${attachment.fileName} | ${attachment.kindLabel} | ${attachment.sizeDisplay}")
+                if (attachment.truncated) append(" | TRUNCATED")
+                append("]\n")
+                append(attachment.textContent)
+                append("\n[End Attached File]\n\n")
+            }
             append(prompt.trim())
         }
 
-        var usedModelLabel = "gemini-4-hydrogen"
+        val userContent = content("user") {
+            if (attachment?.bitmap != null) {
+                image(attachment.bitmap)
+            } else if (attachment?.inlineBytes != null) {
+                inlineData(attachment.inlineBytes, attachment.mimeType)
+            }
+            text(enrichedPrompt)
+        }
+
+        var usedModelLabel = if (reasoningMode == "Fast") "gemini-3.5-flash-lite (Fast)" else "gemini-4-hydrogen ($reasoningMode)"
         var usedFailover = false
 
-        val fullText = runWithFallback { model, label ->
+        val fullText = runWithFallback(reasoningMode) { model, label ->
             usedModelLabel = label
-            if (label != "gemini-4-hydrogen") usedFailover = true
+            if (label.contains("Fallback", ignoreCase = true) ||
+                (reasoningMode == "Fast" && label.contains("Low", ignoreCase = true))
+            ) {
+                usedFailover = true
+            }
             val chat = model.startChat(history = chatHistory)
             val accumulated = StringBuilder()
-            chat.sendMessageStream(enrichedPrompt).collect { chunk ->
+            chat.sendMessageStream(userContent).collect { chunk ->
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
                     accumulated.append(delta)
@@ -184,11 +255,19 @@ class FirebaseAiRepository : AiRepository {
 
         val trace = buildString {
             appendLine("Provider: Firebase AI Logic (App Check verified)")
+            appendLine("Reasoning Mode: $reasoningMode")
             appendLine("Model: $usedModelLabel${if (usedFailover) " (automatic failover)" else ""}")
             appendLine("Bot Route: $activeBotName")
+            appendLine("Soul Tone: ${soulTone.presetName}")
             appendLine("Gotchas Checked: $gotchaCount rule(s)")
+            if (retrievedMemories.isNotEmpty()) {
+                appendLine("BM25 Memories Injected: ${retrievedMemories.size}")
+            }
             if (activeSkillPlaybooks.isNotEmpty()) {
                 appendLine("Skill Playbooks Applied: ${activeSkillPlaybooks.size}")
+            }
+            if (attachment != null) {
+                appendLine("Attachment Sent: ${attachment.fileName} (${attachment.kindLabel}, ${attachment.sizeDisplay})")
             }
         }.trim()
 

@@ -58,6 +58,11 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
     private val _ttsReadyState = MutableStateFlow(false)
     val ttsReadyState: StateFlow<Boolean> = _ttsReadyState.asStateFlow()
 
+    private val _lipLevel = MutableStateFlow(0f)
+    val lipLevel: StateFlow<Float> = _lipLevel.asStateFlow()
+
+    private var activeWordBurst = 0f
+
     init {
         if (tts == null) {
             _voiceError.value = "Text-to-Speech engine could not be initialized on this device."
@@ -94,22 +99,38 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
                 _isSpeaking.value = true
+                activeWordBurst = 0.85f
+                _lipLevel.value = 0.85f
+            }
+
+            override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+                // Modulate mouth openness with word length/position for crisp syllable lip-sync
+                val span = (end - start).coerceIn(1, 12)
+                val target = (0.35f + (span / 12f) * 0.65f).coerceIn(0.35f, 1.0f)
+                activeWordBurst = target
+                _lipLevel.value = target
             }
 
             override fun onDone(utteranceId: String?) {
                 if (utteranceId == null || utteranceId == lastUtteranceId) {
                     _isSpeaking.value = false
+                    activeWordBurst = 0f
+                    _lipLevel.value = 0f
                 }
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
                 _isSpeaking.value = false
+                activeWordBurst = 0f
+                _lipLevel.value = 0f
                 _voiceError.value = "Text-to-Speech playback failed."
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
                 _isSpeaking.value = false
+                activeWordBurst = 0f
+                _lipLevel.value = 0f
                 _voiceError.value = "Text-to-Speech playback error (code $errorCode)."
             }
         })
@@ -135,12 +156,8 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
         }
     }
 
-    fun speakChunked(text: String, voiceProfile: String) {
-        val clean = text
-            .replace(Regex("```[\\s\\S]*?```"), " Code block omitted. ")
-            .replace(Regex("[`*_#>]"), "")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+    fun speakChunked(text: String, voiceProfile: String, tone: SoulToneState? = null) {
+        val clean = TtsHumanizer.prepare(text)
         if (clean.isBlank()) return
 
         val engine = tts
@@ -153,13 +170,15 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
             return
         }
 
-        val (pitch, rate) = when (voiceProfile) {
+        val (basePitch, baseRate) = when (voiceProfile) {
             "af_bella" -> 1.06f to 1.04f
             "af_sarah" -> 1.12f to 0.98f
             "am_adam" -> 0.88f to 1.02f
             "bf_emma" -> 1.02f to 0.96f
             else -> 1.0f to 1.0f
         }
+        val pitch = (basePitch * (tone?.pitchMultiplier ?: 1f)).coerceIn(0.8f, 1.25f)
+        val rate = (baseRate * (tone?.rateMultiplier ?: 1f)).coerceIn(0.8f, 1.25f)
         engine.setPitch(pitch)
         engine.setSpeechRate(rate)
 
@@ -350,6 +369,8 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
             // Ignore
         }
         _isSpeaking.value = false
+        activeWordBurst = 0f
+        _lipLevel.value = 0f
     }
 
     fun stop() {

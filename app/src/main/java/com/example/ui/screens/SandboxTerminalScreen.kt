@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.KaliProfile
 import com.example.core.KaliWizardState
+import com.example.core.LoopBreakerState
 import com.example.core.NativeLibStatus
 import com.example.data.db.TerminalLogEntity
 import com.example.ui.KaliArchiveStatus
@@ -106,9 +107,11 @@ fun SandboxTerminalScreen(
     kaliWizardState: KaliWizardState,
     nativeLibChecks: List<NativeLibStatus>,
     nativeLibDirPath: String,
+    loopBreakerState: LoopBreakerState = LoopBreakerState(),
     onHomeClick: () -> Unit,
     onSetQuarantineMode: (Boolean) -> Unit,
     onExecuteCommand: (String) -> Unit,
+    onResetLoopBreaker: () -> Unit = {},
     onSelectKaliProfile: (KaliProfile) -> Unit,
     onStartKaliDownload: (KaliProfile) -> Unit,
     onCancelKaliWizard: () -> Unit,
@@ -279,8 +282,8 @@ fun SandboxTerminalScreen(
             fun tabComplete() {
                 val candidates = listOf(
                     "help", "ls", "pwd", "cat", "touch", "write", "echo", "mkdir",
-                    "mem", "uname", "date", "whoami", "scan", "rea", "inspect", "clear",
-                    "README.txt"
+                    "mem", "uname", "date", "whoami", "scan", "rea", "inspect",
+                    "calc", "uds", "brain-logs", "seccomp-status", "clear", "README.txt"
                 )
                 val text = cmdField.text
                 val cursor = cmdField.selection.end.coerceIn(0, text.length)
@@ -477,6 +480,39 @@ fun SandboxTerminalScreen(
                 }
             }
 
+            if (loopBreakerState.tripped) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF230C0F))
+                        .border(1.dp, StatusDanger.copy(alpha = 0.7f))
+                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                        .testTag("terminal_loop_breaker_banner"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = loopBreakerState.checkpointNote.ifBlank { "Loop Breaker tripped after 3 failures." },
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.sp,
+                        color = StatusDanger,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(StatusDanger.copy(alpha = 0.2f))
+                            .border(1.dp, StatusDanger, RoundedCornerShape(6.dp))
+                            .clickable(onClick = onResetLoopBreaker)
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .testTag("terminal_loop_breaker_reset")
+                    ) {
+                        Text("RESET", fontFamily = JetBrainsMono, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = StatusDanger)
+                    }
+                }
+            }
+
             // Text shortcut chips above the input box (matching ChatVoiceScreen style)
             Row(
                 modifier = Modifier
@@ -508,6 +544,18 @@ fun SandboxTerminalScreen(
                     historyIndex = -1
                     onExecuteCommand("mem")
                 }
+                TerminalShortcutChip("uds", AccentCyan) {
+                    historyIndex = -1
+                    onExecuteCommand("uds")
+                }
+                TerminalShortcutChip("brain-logs", AccentCyan) {
+                    historyIndex = -1
+                    onExecuteCommand("brain-logs")
+                }
+                TerminalShortcutChip("seccomp-status", accent) {
+                    historyIndex = -1
+                    onExecuteCommand("seccomp-status")
+                }
                 TerminalShortcutChip("uname", accent) {
                     historyIndex = -1
                     onExecuteCommand("uname")
@@ -520,7 +568,7 @@ fun SandboxTerminalScreen(
                     val clip = clipboard.getText()?.text.orEmpty()
                     if (clip.isNotEmpty()) insertAtCursor(clip)
                 }
-                listOf("cat ", "rea ", "scan ", "echo ", "touch ", "mkdir ").forEach { prefix ->
+                listOf("cat ", "rea ", "calc ", "scan ", "echo ", "touch ", "mkdir ").forEach { prefix ->
                     TerminalShortcutChip(prefix.trim(), accent) { insertAtCursor(prefix) }
                 }
                 TerminalShortcutChip("HOME", TextSecondary) {

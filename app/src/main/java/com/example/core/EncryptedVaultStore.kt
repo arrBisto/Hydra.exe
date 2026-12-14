@@ -81,6 +81,43 @@ class EncryptedVaultStore(context: Context) {
         return prefs.contains("ct_$safeHandle") && prefs.contains("iv_$safeHandle")
     }
 
+    /**
+     * Decrypts a secret by handle name (case-insensitive alias lookup) strictly in memory
+     * for outbound HTTPS API calls initiated by the user. Never log or display the return value.
+     */
+    fun readSecret(handleName: String): String? {
+        val target = sanitizeHandle(handleName)
+        if (target.isEmpty()) return null
+        val matchedKey = when {
+            prefs.contains("ct_$target") && prefs.contains("iv_$target") -> target
+            else -> prefs.all.keys
+                .asSequence()
+                .filter { it.startsWith("ct_") }
+                .map { it.removePrefix("ct_") }
+                .firstOrNull { it.equals(target, ignoreCase = true) }
+        } ?: return null
+
+        val encodedIv = prefs.getString("iv_$matchedKey", null) ?: return null
+        val encodedCipher = prefs.getString("ct_$matchedKey", null) ?: return null
+        return try {
+            val iv = Base64.decode(encodedIv, Base64.NO_WRAP)
+            val ct = Base64.decode(encodedCipher, Base64.NO_WRAP)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            val plainBytes = cipher.doFinal(ct)
+            val value = String(plainBytes, StandardCharsets.UTF_8)
+            plainBytes.fill(0)
+            value.trim().takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun listHandles(): List<String> = prefs.all.keys
+        .filter { it.startsWith("ct_") }
+        .map { it.removePrefix("ct_") }
+        .sorted()
+
     fun verifyKeystoreReady(): Boolean {
         return try {
             val key = getOrCreateMasterKey()

@@ -15,6 +15,9 @@ data class DeviceTelemetry(
     val availRamGb: Float = 0f,
     val temperatureC: Float? = null,
     val cpuCores: Int = Runtime.getRuntime().availableProcessors(),
+    val bigCores: Int = 0,
+    val littleCores: Int = 0,
+    val recommendedThreads: Int = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 6),
     val deviceLabel: String = Build.MODEL ?: "Android ARM64",
     val isThermalThrottled: Boolean = false,
     val lowMemory: Boolean = false
@@ -24,9 +27,18 @@ data class DeviceTelemetry(
 
     val tempDisplay: String
         get() = temperatureC?.let { String.format(Locale.US, "%.1f°C", it) } ?: "N/A"
+
+    val clusterDisplay: String
+        get() = if (bigCores > 0 && littleCores > 0) {
+            "${bigCores}P+${littleCores}E (${recommendedThreads}T)"
+        } else {
+            "${cpuCores}C (${recommendedThreads}T)"
+        }
 }
 
 class DeviceTelemetryMonitor(private val context: Context) {
+    private val cachedTopology: Pair<Int, Int> by lazy { detectCpuTopology() }
+
     fun sample(thermalLimitC: Float = 43.0f): DeviceTelemetry {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
@@ -42,17 +54,54 @@ class DeviceTelemetryMonitor(private val context: Context) {
 
         val tempC = readBatteryTemperatureC() ?: readSysfsThermalC()
         val throttled = tempC != null && tempC >= thermalLimitC
+        val cores = Runtime.getRuntime().availableProcessors()
+        val (bigCores, littleCores) = cachedTopology
+        val baseThreads = when {
+            bigCores > 0 -> bigCores.coerceIn(2, 6)
+            else -> (cores / 2).coerceIn(2, 6)
+        }
+        val recommended = when {
+            throttled -> 2
+            tempC != null && tempC >= thermalLimitC - 2.5f -> (baseThreads - 1).coerceAtLeast(2)
+            else -> baseThreads
+        }
 
         return DeviceTelemetry(
             usedRamGb = usedGb,
             totalRamGb = totalGb,
             availRamGb = availGb,
             temperatureC = tempC,
-            cpuCores = Runtime.getRuntime().availableProcessors(),
+            cpuCores = cores,
+            bigCores = bigCores,
+            littleCores = littleCores,
+            recommendedThreads = recommended,
             deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
             isThermalThrottled = throttled,
             lowMemory = memInfo.lowMemory
         )
+    }
+
+    private fun detectCpuTopology(): Pair<Int, Int> {
+        return try {
+            val cpuDir = File("/sys/devices/system/cpu")
+            if (!cpuDir.isDirectory || !cpuDir.canRead()) return 0 to 0
+            val freqs = cpuDir.listFiles { f -> Regex("cpu\\d+").matches(f.name) }
+                ?.mapNotNull { dir ->
+                    val f = File(dir, "cpufreq/cpuinfo_max_freq")
+                    if (f.canRead()) f.readText().trim().toLongOrNull() else null
+                }
+                .orEmpty()
+            if (freqs.size < 2) return 0 to 0
+            val minFreq = freqs.minOrNull() ?: return 0 to 0
+            val maxFreq = freqs.maxOrNull() ?: return 0 to 0
+            if (maxFreq - minFreq < 200_000L) return 0 to 0
+            val threshold = minFreq + ((maxFreq - minFreq) * 0.35).toLong()
+            val big = freqs.count { it >= threshold }
+            val little = freqs.size - big
+            big to little
+        } catch (_: Exception) {
+            0 to 0
+        }
     }
 
     private fun readProcMemKb(key: String): Long? {

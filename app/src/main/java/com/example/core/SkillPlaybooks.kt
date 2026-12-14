@@ -115,6 +115,16 @@ object SkillPlaybooks {
             promptGuidance = "blender-export-pipelines: Export Godot 4-ready `.glb` via `bpy.ops.export_scene.gltf` with `export_yup=True`, `export_apply=True`, `export_materials='EXPORT'`, explicit selection filtering, and collision suffix conventions (`-col`, `-colonly`).",
             defaultEnabled = true
         ),
+        PlaybookEntry(
+            name = "blender-vrm-retarget",
+            category = CATEGORY_BLENDER,
+            runtime = "Playbook • CLI",
+            ramFootprint = "0 MB",
+            description = "Headless VRM/GLB/ZIP bone retargeting and humanoid auto-rigging workflow running inside Proot Kali.",
+            sourceRepo = "Lilith-OS-Brain + blender-skills",
+            promptGuidance = "blender-vrm-retarget: Map source/target humanoid bone chains explicitly (hips, spine, neck, limbs, digits), normalize rest pose T/A-pose offsets before baking constraints, keep <=4 bone influences per vertex, and emit GLB/VRM validation JSON headless.",
+            defaultEnabled = false
+        ),
 
         // --- REA: Reverse Engineer Anything (morluto/rea) ---
         PlaybookEntry(

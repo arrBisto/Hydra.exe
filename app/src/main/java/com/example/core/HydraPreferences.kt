@@ -20,7 +20,22 @@ data class HydraSettings(
     val githubHandle: String = "Not Connected",
     val selectedOrchestratorModel: String = "",
     val selectedCodingModel: String = "",
-    val selectedVoiceModel: String = ""
+    val selectedVoiceModel: String = "",
+    // New Lilith-OS Harness controls
+    val keepAwakeEnabled: Boolean = false,
+    val ragAutoInjectEnabled: Boolean = true,
+    val reasoningMode: String = "Deep Think",
+    val udsSocketName: String = "lilith_brain_uds",
+    val autoLaunchBrain: Boolean = false,
+    val selectedCloudProvider: String = "Gemini (Firebase)",
+    val openRouterFailoverEnabled: Boolean = true,
+    val avatarFolderUri: String = "",
+    val avatarFolderLabel: String = "No 3D Folder Linked",
+    val selectedAvatarUri: String = "",
+    val selectedAvatarName: String = "",
+    val avatarLoadPending: Boolean = false,
+    val modelLoadPending: Boolean = false,
+    val lastDynamicTabJson: String = ""
 )
 
 class HydraPreferences(context: Context) {
@@ -44,7 +59,21 @@ class HydraPreferences(context: Context) {
         githubHandle = prefs.getString("github_handle", "Not Connected") ?: "Not Connected",
         selectedOrchestratorModel = prefs.getString("sel_orch_model", "") ?: "",
         selectedCodingModel = prefs.getString("sel_code_model", "") ?: "",
-        selectedVoiceModel = prefs.getString("sel_voice_model", "") ?: ""
+        selectedVoiceModel = prefs.getString("sel_voice_model", "") ?: "",
+        keepAwakeEnabled = prefs.getBoolean("keep_awake", false),
+        ragAutoInjectEnabled = prefs.getBoolean("rag_auto_inject", true),
+        reasoningMode = prefs.getString("reasoning_mode", "Deep Think") ?: "Deep Think",
+        udsSocketName = prefs.getString("uds_socket_name", "lilith_brain_uds") ?: "lilith_brain_uds",
+        autoLaunchBrain = prefs.getBoolean("auto_launch_brain", false),
+        selectedCloudProvider = prefs.getString("sel_cloud_provider", "Gemini (Firebase)") ?: "Gemini (Firebase)",
+        openRouterFailoverEnabled = prefs.getBoolean("openrouter_failover", true),
+        avatarFolderUri = prefs.getString("avatar_folder_uri", "") ?: "",
+        avatarFolderLabel = prefs.getString("avatar_folder_label", "No 3D Folder Linked") ?: "No 3D Folder Linked",
+        selectedAvatarUri = prefs.getString("sel_avatar_uri", "") ?: "",
+        selectedAvatarName = prefs.getString("sel_avatar_name", "") ?: "",
+        avatarLoadPending = prefs.getBoolean("avatar_load_pending", false),
+        modelLoadPending = prefs.getBoolean("model_load_pending", false),
+        lastDynamicTabJson = prefs.getString("last_dynamic_tab_json", "") ?: ""
     )
 
     fun update(transform: (HydraSettings) -> HydraSettings) {
@@ -65,6 +94,20 @@ class HydraPreferences(context: Context) {
             .putString("sel_orch_model", next.selectedOrchestratorModel)
             .putString("sel_code_model", next.selectedCodingModel)
             .putString("sel_voice_model", next.selectedVoiceModel)
+            .putBoolean("keep_awake", next.keepAwakeEnabled)
+            .putBoolean("rag_auto_inject", next.ragAutoInjectEnabled)
+            .putString("reasoning_mode", next.reasoningMode)
+            .putString("uds_socket_name", next.udsSocketName)
+            .putBoolean("auto_launch_brain", next.autoLaunchBrain)
+            .putString("sel_cloud_provider", next.selectedCloudProvider)
+            .putBoolean("openrouter_failover", next.openRouterFailoverEnabled)
+            .putString("avatar_folder_uri", next.avatarFolderUri)
+            .putString("avatar_folder_label", next.avatarFolderLabel)
+            .putString("sel_avatar_uri", next.selectedAvatarUri)
+            .putString("sel_avatar_name", next.selectedAvatarName)
+            .putBoolean("avatar_load_pending", next.avatarLoadPending)
+            .putBoolean("model_load_pending", next.modelLoadPending)
+            .putString("last_dynamic_tab_json", next.lastDynamicTabJson)
             .commit()
         _settings.value = next
     }

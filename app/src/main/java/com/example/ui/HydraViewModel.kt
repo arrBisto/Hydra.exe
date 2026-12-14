@@ -6,11 +6,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -20,8 +23,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.AiRepository
 import com.example.core.AstSymbolExtractor
+import com.example.core.BrainBm25Retriever
+import com.example.core.BrainEvent
+import com.example.core.BrainUdsClient
+import com.example.core.BrainUdsStatus
+import com.example.core.CloudProvider
 import com.example.core.DeviceTelemetry
 import com.example.core.DeviceTelemetryMonitor
+import com.example.core.DynamicTabParser
+import com.example.core.DynamicTabSchema
 import com.example.core.EncryptedVaultStore
 import com.example.core.FirebaseAiRepository
 import com.example.core.HydraPreferences
@@ -31,14 +41,24 @@ import com.example.core.KaliRootfsManager
 import com.example.core.KaliWizardPhase
 import com.example.core.KaliWizardState
 import com.example.core.LocalModelScanner
+import com.example.core.LoopBreaker
+import com.example.core.LoopBreakerState
+import com.example.core.MultiProviderCloudClient
 import com.example.core.NativeLibStatus
+import com.example.core.PendingBrainAction
+import com.example.core.PendingChatAttachment
+import com.example.core.ProviderKeyStatus
 import com.example.core.ReaBinaryInspector
 import com.example.core.ReaDossier
+import com.example.core.SafeMathEvaluator
 import com.example.core.SandboxShellRunner
+import com.example.core.ScannedAvatar
 import com.example.core.ScannedModel
 import com.example.core.SecretFinding
 import com.example.core.SecretLeakScanner
 import com.example.core.SkillPlaybooks
+import com.example.core.SoulToneState
+import com.example.core.ToolRagImporter
 import com.example.core.VoiceController
 import com.example.data.HydraRepository
 import com.example.data.db.AssetItemEntity
@@ -87,6 +107,12 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
     private val shellRunner = SandboxShellRunner(application)
     private val modelScanner = LocalModelScanner(application)
     private val kaliRootfsManager = KaliRootfsManager(application)
+    private val udsClient = BrainUdsClient(application)
+    private val multiCloudClient by lazy { MultiProviderCloudClient(vaultStore) }
+    private val terminalLoopBreaker = LoopBreaker(maxAttempts = 3)
+    private val aiLoopBreaker = LoopBreaker(maxAttempts = 3)
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var activeStreamJob: Job? = null
     val prefs = HydraPreferences(application)
     val voiceController = VoiceController(application)
 
@@ -95,6 +121,7 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
     val isListening: StateFlow<Boolean> = voiceController.isListening
     val partialTranscript: StateFlow<String> = voiceController.partialTranscript
     val soundLevel: StateFlow<Float> = voiceController.soundLevel
+    val lipLevel: StateFlow<Float> = voiceController.lipLevel
     val voiceError: StateFlow<String?> = voiceController.voiceError
 
     val messages: StateFlow<List<ChatMessageEntity>> = repo.messages
@@ -183,6 +210,49 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
     private val _isInspectingRea = MutableStateFlow(false)
     val isInspectingRea: StateFlow<Boolean> = _isInspectingRea.asStateFlow()
 
+    private val _pendingAttachment = MutableStateFlow<PendingChatAttachment?>(null)
+    val pendingAttachment: StateFlow<PendingChatAttachment?> = _pendingAttachment.asStateFlow()
+
+    private val _soulTone = MutableStateFlow(SoulToneState.presets.first())
+    val soulTone: StateFlow<SoulToneState> = _soulTone.asStateFlow()
+
+    private val _loopBreakerState = MutableStateFlow(LoopBreakerState())
+    val loopBreakerState: StateFlow<LoopBreakerState> = _loopBreakerState.asStateFlow()
+
+    private val _udsStatus = MutableStateFlow<BrainUdsStatus?>(null)
+    val udsStatus: StateFlow<BrainUdsStatus?> = _udsStatus.asStateFlow()
+
+    private val _promptQueue = MutableStateFlow<List<String>>(emptyList())
+    val promptQueue: StateFlow<List<String>> = _promptQueue.asStateFlow()
+
+    private val _pendingActionRequest = MutableStateFlow<PendingBrainAction?>(null)
+    val pendingActionRequest: StateFlow<PendingBrainAction?> = _pendingActionRequest.asStateFlow()
+
+    private val _providerStatuses = MutableStateFlow<List<ProviderKeyStatus>>(emptyList())
+    val providerStatuses: StateFlow<List<ProviderKeyStatus>> = _providerStatuses.asStateFlow()
+
+    private val _isCheckingKeys = MutableStateFlow(false)
+    val isCheckingKeys: StateFlow<Boolean> = _isCheckingKeys.asStateFlow()
+
+    private val _scannedAvatars = MutableStateFlow(modelScanner.loadSavedAvatars())
+    val scannedAvatars: StateFlow<List<ScannedAvatar>> = _scannedAvatars.asStateFlow()
+
+    private val _avatarCrashNotice = MutableStateFlow<String?>(null)
+    val avatarCrashNotice: StateFlow<String?> = _avatarCrashNotice.asStateFlow()
+
+    private val _activeDynamicTab = MutableStateFlow(
+        DynamicTabParser.parse(
+            prefs.settings.value.lastDynamicTabJson.ifBlank { DynamicTabParser.presetSystemHealthJson }
+        ).getOrElse { DynamicTabParser.parse(DynamicTabParser.presetSystemHealthJson).getOrThrow() }
+    )
+    val activeDynamicTab: StateFlow<DynamicTabSchema> = _activeDynamicTab.asStateFlow()
+
+    private val _dynamicTabError = MutableStateFlow<String?>(null)
+    val dynamicTabError: StateFlow<String?> = _dynamicTabError.asStateFlow()
+
+    private val _isImportingToolRag = MutableStateFlow(false)
+    val isImportingToolRag: StateFlow<Boolean> = _isImportingToolRag.asStateFlow()
+
     private val _scannedModels = MutableStateFlow(modelScanner.loadSavedModels())
     val scannedModels: StateFlow<List<ScannedModel>> = _scannedModels.asStateFlow()
 
@@ -203,6 +273,20 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         val uncleanPreviousBoot = prefs.checkAndMarkBootStart()
+        // Crash guard: if a previous 3D avatar load aborted before completing, skip auto-reloading it
+        if (prefs.settings.value.avatarLoadPending) {
+            val badName = prefs.settings.value.selectedAvatarName.ifBlank { "previous 3D model" }
+            prefs.update { it.copy(avatarLoadPending = false, selectedAvatarUri = "", selectedAvatarName = "") }
+            _avatarCrashNotice.value = "Crash guard skipped '$badName' because the last load did not finish cleanly. Pick another rig or tap to dismiss."
+        }
+        udsClient.configuredSocketName = prefs.settings.value.udsSocketName
+        // Tie optional CPU partial wake lock strictly to Settings toggle
+        viewModelScope.launch {
+            settings.collect { s ->
+                udsClient.configuredSocketName = s.udsSocketName
+                syncWakeLock(s.keepAwakeEnabled)
+            }
+        }
         viewModelScope.launch {
             repo.initializeDefaults()
             if (uncleanPreviousBoot) {
@@ -368,10 +452,36 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun sendChatPrompt(rawPrompt: String, launchChatIfHome: Boolean = false) {
-        val text = rawPrompt.trim()
-        if (text.isEmpty() || _isGenerating.value) return
+    fun sendChatPrompt(
+        rawPrompt: String,
+        launchChatIfHome: Boolean = false,
+        forceSpeakReply: Boolean = false
+    ) {
+        val attachment = _pendingAttachment.value
+        val typedText = rawPrompt.trim()
+        if (typedText.isEmpty() && attachment == null) return
         if (launchChatIfHome) _activeWorkspace.value = HydraWorkspace.CHAT
+
+        // Queue prompt cleanly if another reply is still streaming
+        if (_isGenerating.value) {
+            if (attachment == null && typedText.isNotEmpty()) {
+                _promptQueue.value = _promptQueue.value + typedText
+                _statusBanner.value = "Queued prompt (#${_promptQueue.value.size}) — sends when current reply ends"
+            } else {
+                _statusBanner.value = "Wait for current reply to finish before sending a file attachment."
+            }
+            return
+        }
+
+        val text = typedText.ifEmpty {
+            "Please analyze the attached file (${attachment?.fileName.orEmpty()})."
+        }
+        val userBubbleText = if (attachment != null) {
+            "$text\n\n[Attached: ${attachment.fileName} • ${attachment.kindLabel} • ${attachment.sizeDisplay}]"
+        } else {
+            text
+        }
+        _pendingAttachment.value = null
 
         val slash = if (text.startsWith("/")) text.substringBefore(" ") else null
         val mentionedBot = if (text.startsWith("@")) {
@@ -384,11 +494,38 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
             ?: bots.value.firstOrNull { it.isEnabled }
             ?: CustomBotEntity(0, "Dolphin-3B Chief", "@chief", "Orchestrator", "Gemini Cloud", "af_bella", "", 0, true, 0xFF00E5FF)
 
+        // Fast on-device /calc path (zero tokens, zero eval risk)
+        if (slash != null && slash.equals("/calc", ignoreCase = true) && attachment == null) {
+            val expr = text.removePrefix(slash).trim()
+            viewModelScope.launch {
+                repo.addMessage(ChatMessageEntity(role = "user", senderName = "Operator", content = text, tokenCount = 4))
+                val evalRes = SafeMathEvaluator.evaluate(expr)
+                val body = evalRes.fold(
+                    onSuccess = { "$expr = ${SafeMathEvaluator.formatValue(it)}" },
+                    onFailure = { "Math error: ${it.message ?: "Invalid expression"}" }
+                )
+                repo.addMessage(
+                    ChatMessageEntity(
+                        role = "assistant",
+                        senderName = "Hydra Math",
+                        content = body,
+                        thinkingTrace = "Evaluated locally via SafeMathEvaluator (0 cloud tokens used).",
+                        modelTag = "local-math",
+                        tokenCount = 2
+                    )
+                )
+                if (forceSpeakReply || _openTalkEnabled.value) {
+                    voiceController.speakChunked(body, settings.value.activeVoiceProfile, _soulTone.value)
+                }
+            }
+            return
+        }
+
         val priorHistory = messages.value
             .filter { it.content.isNotBlank() }
             .map { it.role to it.content }
 
-        viewModelScope.launch {
+        activeStreamJob = viewModelScope.launch {
             _isGenerating.value = true
             _chatError.value = null
             _streamingReply.value = ""
@@ -397,30 +534,68 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                 ChatMessageEntity(
                     role = "user",
                     senderName = "Operator",
-                    content = text,
+                    content = userBubbleText,
                     tokenCount = (text.length / 4).coerceAtLeast(4)
                 )
             )
             try {
+                if (!aiLoopBreaker.checkAllowed(text)) {
+                    val msg = "Loop Breaker active: identical prompt failed 3 times. Rephrase or reset the breaker before retrying."
+                    _chatError.value = msg
+                    _statusBanner.value = msg
+                    return@launch
+                }
+                val currentSettings = settings.value
                 val gotchaCount = brainEntries.value.count { it.bucket == "Gotchas" }
                 val enabledSkillNames = skills.value.filter { it.isEnabled }.map { it.name }.toSet()
                 val activePlaybooks = SkillPlaybooks.guidanceForEnabledSkills(enabledSkillNames)
-                _taskStage.value = if (activePlaybooks.isNotEmpty()) {
-                    "2/3 Streaming Gemini (${activePlaybooks.size} playbook(s) active)"
+                val bm25Hits = if (currentSettings.ragAutoInjectEnabled) {
+                    BrainBm25Retriever.buildPromptContextBlock(brainEntries.value, text, limit = 4)
                 } else {
-                    "2/3 Streaming Gemini via Firebase AI Logic"
+                    emptyList()
                 }
-                val reply = aiRepo.generateReplyStream(
-                    prompt = text,
-                    history = priorHistory,
-                    activeBotName = activeBot.name,
-                    slashCommand = slash,
-                    gotchaCount = gotchaCount,
-                    activeSkillPlaybooks = activePlaybooks,
-                    onPartialText = { partial ->
-                        _streamingReply.value = partial
+                val tone = _soulTone.value
+                val requestedProvider = CloudProvider.fromDisplayName(currentSettings.selectedCloudProvider)
+
+                val reply = if (requestedProvider != CloudProvider.GEMINI_FIREBASE && attachment == null) {
+                    _taskStage.value = "2/3 Streaming ${requestedProvider.displayName} (Vault HTTPS)"
+                    val sysPrompt = buildString {
+                        append("You are ${activeBot.name} inside HYDRA.EXE. ${tone.toPromptTag()}. ")
+                        append("Keep answers concise, accurate, and practical.")
+                        if (bm25Hits.isNotEmpty()) {
+                            append("\n\nRelevant Memory:\n")
+                            bm25Hits.forEach { append("- $it\n") }
+                        }
                     }
-                )
+                    multiCloudClient.streamReply(
+                        requestedProvider = requestedProvider,
+                        allowOpenRouterFallback = currentSettings.openRouterFailoverEnabled,
+                        prompt = text,
+                        history = priorHistory,
+                        systemPrompt = sysPrompt,
+                        onPartialText = { partial -> _streamingReply.value = partial }
+                    )
+                } else {
+                    _taskStage.value = when {
+                        attachment != null -> "2/3 Sending ${attachment.kindLabel.lowercase()} + prompt to Gemini"
+                        bm25Hits.isNotEmpty() -> "2/3 Streaming Gemini (${currentSettings.reasoningMode} • ${bm25Hits.size} BM25)"
+                        else -> "2/3 Streaming Gemini (${currentSettings.reasoningMode})"
+                    }
+                    aiRepo.generateReplyStream(
+                        prompt = text,
+                        history = priorHistory,
+                        activeBotName = activeBot.name,
+                        slashCommand = slash,
+                        gotchaCount = gotchaCount,
+                        activeSkillPlaybooks = activePlaybooks,
+                        retrievedMemories = bm25Hits,
+                        soulTone = tone,
+                        reasoningMode = currentSettings.reasoningMode,
+                        attachment = attachment,
+                        onPartialText = { partial -> _streamingReply.value = partial }
+                    )
+                }
+                aiLoopBreaker.recordOutcome(text, succeeded = true)
                 _taskStage.value = "3/3 Saving reply & telemetry"
                 _streamingReply.value = ""
                 repo.addMessage(
@@ -435,34 +610,292 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                         isSampleNotice = reply.isSampleMode
                     )
                 )
-                // Update token counter on active Cloud waterfall node (Gemini slot)
                 val cloudNode = waterfallNodes.value.firstOrNull {
                     it.tierType == "Cloud" && it.modelName.contains("Gemini", ignoreCase = true)
                 } ?: waterfallNodes.value.firstOrNull { it.tierType == "Cloud" && it.status == "Active" }
                 if (cloudNode != null) {
                     repo.updateWaterfallNode(cloudNode.copy(tokensUsed = cloudNode.tokensUsed + reply.tokenCount))
                 }
-                if (_openTalkEnabled.value) {
-                    voiceController.speakChunked(reply.text, settings.value.activeVoiceProfile)
+                if (forceSpeakReply || _openTalkEnabled.value) {
+                    voiceController.speakChunked(reply.text, currentSettings.activeVoiceProfile, tone)
                 }
             } catch (e: TimeoutCancellationException) {
-                Log.e("HydraViewModel", "Gemini streaming request timed out", e)
-                val msg = "Gemini request timed out on both primary and fallback models. Check your connection and try again."
+                Log.e("HydraViewModel", "Streaming request timed out", e)
+                val breaker = aiLoopBreaker.recordOutcome(text, succeeded = false, detail = "Timeout")
+                if (breaker.tripped) _loopBreakerState.value = breaker
+                val msg = "Request timed out. Check your connection and try again."
                 _chatError.value = msg
                 _statusBanner.value = msg
             } catch (e: CancellationException) {
-                throw e
+                val partial = _streamingReply.value.trim()
+                if (partial.isNotEmpty()) {
+                    repo.addMessage(
+                        ChatMessageEntity(
+                            role = "assistant",
+                            senderName = activeBot.name,
+                            content = "$partial\n\n[Stopped]",
+                            thinkingTrace = "Generation cancelled by operator.",
+                            modelTag = "stopped",
+                            tokenCount = (partial.length / 4).coerceAtLeast(1)
+                        )
+                    )
+                }
+                _statusBanner.value = "Generation stopped"
             } catch (e: Exception) {
-                Log.e("HydraViewModel", "Gemini request failed", e)
+                Log.e("HydraViewModel", "AI request failed", e)
                 val detail = e.localizedMessage?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName
-                val msg = "Gemini error: $detail"
+                val breaker = aiLoopBreaker.recordOutcome(text, succeeded = false, detail = detail)
+                if (breaker.tripped) _loopBreakerState.value = breaker
+                val msg = "AI error: $detail"
                 _chatError.value = msg
                 _statusBanner.value = msg
             } finally {
                 _streamingReply.value = ""
                 _taskStage.value = null
                 _isGenerating.value = false
+                activeStreamJob = null
+                // Drain next queued prompt automatically if present
+                val nextQueued = _promptQueue.value.firstOrNull()
+                if (nextQueued != null) {
+                    _promptQueue.value = _promptQueue.value.drop(1)
+                    viewModelScope.launch { sendChatPrompt(nextQueued, forceSpeakReply = forceSpeakReply) }
+                }
             }
+        }
+    }
+
+    fun stopGenerating() {
+        activeStreamJob?.cancel()
+        activeStreamJob = null
+    }
+
+    fun clearPromptQueue() {
+        _promptQueue.value = emptyList()
+    }
+
+    fun cycleReasoningMode() {
+        val modes = listOf("Fast", "Deep Think", "Agentic")
+        val idx = modes.indexOf(settings.value.reasoningMode)
+        val next = modes[(idx + 1) % modes.size]
+        prefs.update { it.copy(reasoningMode = next) }
+        _statusBanner.value = "Reasoning mode: $next"
+    }
+
+    fun toggleRagAutoInject() {
+        val next = !settings.value.ragAutoInjectEnabled
+        prefs.update { it.copy(ragAutoInjectEnabled = next) }
+        _statusBanner.value = if (next) "@RAG auto-context enabled" else "@RAG auto-context paused"
+    }
+
+    fun copyMessageText(text: String) {
+        val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Hydra Chat Message", text))
+        _statusBanner.value = "Copied message to clipboard"
+    }
+
+    fun regenerateLastReply() {
+        if (_isGenerating.value) return
+        val lastUserPrompt = messages.value.lastOrNull { it.role == "user" }?.content
+            ?.substringBefore("\n\n[Attached:")
+            ?.trim()
+        if (lastUserPrompt.isNullOrBlank()) {
+            _statusBanner.value = "No previous user prompt to regenerate."
+            return
+        }
+        sendChatPrompt(lastUserPrompt)
+    }
+
+    fun exportChatMarkdown() {
+        val md = buildString {
+            appendLine("# HYDRA.EXE Conversation Export")
+            appendLine()
+            messages.value.forEach { m ->
+                appendLine("### ${m.senderName} (${m.role})")
+                appendLine(m.content)
+                appendLine()
+            }
+        }
+        val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Hydra Chat Export", md))
+        _statusBanner.value = "Exported ${messages.value.size} message(s) as Markdown to clipboard"
+    }
+
+    fun approveActionRequest() {
+        val action = _pendingActionRequest.value ?: return
+        _pendingActionRequest.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            udsClient.sendActionDecision(action.actionId, approved = true)
+        }
+        _statusBanner.value = "Approved Brain action: ${action.actionType}"
+    }
+
+    fun denyActionRequest() {
+        val action = _pendingActionRequest.value ?: return
+        _pendingActionRequest.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            udsClient.sendActionDecision(action.actionId, approved = false)
+        }
+        _statusBanner.value = "Denied Brain action: ${action.actionType}"
+    }
+
+    @Suppress("unused")
+    fun applyBrainEvent(event: BrainEvent) {
+        when (event) {
+            is BrainEvent.GotchaRecord -> addBrainEntry("Gotchas", event.title, event.content, event.tag)
+            is BrainEvent.ScratchpadUpdate -> addBrainEntry("Scratchpad", "Brain Scratchpad Sync", event.content, "brain_uds")
+            is BrainEvent.DynamicTabSchemaEvent -> applyDynamicTabJson(event.schemaJson)
+            is BrainEvent.ActionRequest -> _pendingActionRequest.value = event.action
+            is BrainEvent.VaultSecretRequest -> _statusBanner.value = "Brain requested Vault secret '${event.alias}': ${event.reason}"
+            else -> Unit
+        }
+    }
+
+    fun checkVaultKeys() {
+        if (_isCheckingKeys.value) return
+        _isCheckingKeys.value = true
+        viewModelScope.launch {
+            try {
+                val results = multiCloudClient.probeAllKeys(settings.value.openRouterFailoverEnabled)
+                _providerStatuses.value = results
+                val active = results.count { it.stateLabel == "ACTIVE" || it.stateLabel == "FALLBACK" }
+                _statusBanner.value = "Checked ${results.size} providers: $active ready"
+            } finally {
+                _isCheckingKeys.value = false
+            }
+        }
+    }
+
+    fun applyDynamicTabJson(rawJson: String) {
+        val parsed = DynamicTabParser.parse(rawJson)
+        parsed.fold(
+            onSuccess = { schema ->
+                _activeDynamicTab.value = schema
+                _dynamicTabError.value = null
+                prefs.update { it.copy(lastDynamicTabJson = schema.rawJson) }
+            },
+            onFailure = { err ->
+                _dynamicTabError.value = "Invalid JSON schema: ${err.localizedMessage ?: "parse error"}"
+            }
+        )
+    }
+
+    fun executeDynamicTabAction(command: String) {
+        when (command) {
+            "probe_uds" -> probeBrainUds()
+            "open_terminal_logs" -> {
+                _activeWorkspace.value = HydraWorkspace.TERMINAL
+                executeSandboxCommand("brain-logs")
+            }
+            "open_avatar" -> _activeWorkspace.value = HydraWorkspace.AVATAR
+            "sleep_repair" -> runSleepConsolidation()
+            else -> if (command.isNotBlank()) showBanner("Dynamic action '$command' triggered")
+        }
+    }
+
+    // 3D Avatar Stage (.glb / .gltf / .vrm)
+    fun scanAvatarFolder(treeUri: Uri) {
+        val app = getApplication<Application>()
+        try {
+            app.contentResolver.takePersistableUriPermission(
+                treeUri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: Exception) {
+            // Transient URI still readable for this session
+        }
+        modelScanner.saveAvatarTreeUri(treeUri)
+        viewModelScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) { modelScanner.scanAvatarTree(treeUri) }
+                _scannedAvatars.value = res.avatars
+                val first = res.avatars.firstOrNull()
+                prefs.update { cur ->
+                    cur.copy(
+                        avatarFolderUri = treeUri.toString(),
+                        avatarFolderLabel = res.folderLabel,
+                        selectedAvatarUri = cur.selectedAvatarUri.ifBlank { first?.uriString.orEmpty() },
+                        selectedAvatarName = cur.selectedAvatarName.ifBlank { first?.displayLabel.orEmpty() }
+                    )
+                }
+                val dupNote = if (res.duplicatesCollapsed > 0) " (${res.duplicatesCollapsed} alias deduped)" else ""
+                _statusBanner.value = "Found ${res.avatars.size} 3D model(s)$dupNote"
+            } catch (e: Exception) {
+                _statusBanner.value = "3D folder scan failed: ${e.localizedMessage ?: "unreadable"}"
+            }
+        }
+    }
+
+    fun pickSingleAvatar(uri: Uri) {
+        val app = getApplication<Application>()
+        runCatching {
+            app.contentResolver.takePersistableUriPermission(
+                uri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        var displayName = uri.lastPathSegment?.substringAfterLast("/") ?: "avatar.glb"
+        runCatching {
+            app.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) displayName = cursor.getString(idx) ?: displayName
+            }
+        }
+        val lower = displayName.lowercase(Locale.US)
+        val format = when {
+            lower.endsWith(".vrm") -> "VRM"
+            lower.endsWith(".gltf") -> "GLTF"
+            else -> "GLB"
+        }
+        val item = ScannedAvatar(displayName, uri.toString(), 0L, format, displayName)
+        _scannedAvatars.value = (_scannedAvatars.value.filterNot { it.uriString == item.uriString } + item)
+        selectAvatar(item)
+    }
+
+    fun selectAvatar(avatar: ScannedAvatar) {
+        _avatarCrashNotice.value = null
+        prefs.update {
+            it.copy(
+                selectedAvatarUri = avatar.uriString,
+                selectedAvatarName = avatar.displayLabel
+            )
+        }
+    }
+
+    fun onAvatarLoadStarted() {
+        prefs.update { it.copy(avatarLoadPending = true) }
+    }
+
+    fun onAvatarLoadFinished(error: String?) {
+        prefs.update { it.copy(avatarLoadPending = false) }
+        if (!error.isNullOrBlank()) {
+            _statusBanner.value = error
+        }
+    }
+
+    fun dismissAvatarCrashNotice() {
+        _avatarCrashNotice.value = null
+    }
+
+    fun sendAvatarVoicePrompt(text: String) {
+        sendChatPrompt(text, launchChatIfHome = false, forceSpeakReply = true)
+    }
+
+    private fun syncWakeLock(enable: Boolean) {
+        try {
+            if (enable) {
+                if (wakeLock == null) {
+                    val pm = getApplication<Application>().getSystemService(Context.POWER_SERVICE) as PowerManager
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HydraExe::KeepAwake")
+                        .apply { setReferenceCounted(false) }
+                }
+                if (wakeLock?.isHeld == false) {
+                    wakeLock?.acquire(4 * 60 * 60 * 1000L) // Safe 4h max cap
+                }
+            } else {
+                if (wakeLock?.isHeld == true) wakeLock?.release()
+            }
+        } catch (_: Exception) {
+            // Ignore wake lock failures on restricted devices
         }
     }
 
@@ -503,7 +936,34 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun speakMessage(text: String) {
-        voiceController.speakChunked(text, settings.value.activeVoiceProfile)
+        voiceController.speakChunked(text, settings.value.activeVoiceProfile, _soulTone.value)
+    }
+
+    fun cycleSoulTone() {
+        val list = SoulToneState.presets
+        val idx = list.indexOfFirst { it.presetName == _soulTone.value.presetName }
+        val next = list[(idx + 1) % list.size]
+        _soulTone.value = next
+        _statusBanner.value = "Tone preset: ${next.presetName}"
+    }
+
+    fun resetLoopBreaker() {
+        terminalLoopBreaker.reset()
+        aiLoopBreaker.reset()
+        _loopBreakerState.value = LoopBreakerState()
+        _statusBanner.value = "Loop Breaker reset."
+    }
+
+    fun probeBrainUds() {
+        viewModelScope.launch {
+            val status = withContext(Dispatchers.IO) { udsClient.probe() }
+            _udsStatus.value = status
+            _statusBanner.value = if (status.reachable) {
+                "Brain UDS online at ${status.endpoint}"
+            } else {
+                "Brain UDS offline (cloud Gemini active)"
+            }
+        }
     }
 
     fun stopSpeaking() {
@@ -512,6 +972,150 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearChatHistory() {
         viewModelScope.launch { repo.clearChat() }
+    }
+
+    fun clearPendingAttachment() {
+        _pendingAttachment.value = null
+    }
+
+    fun attachChatFile(uri: Uri, forceImage: Boolean = false) {
+        viewModelScope.launch {
+            try {
+                val app = getApplication<Application>()
+                val loaded = withContext(Dispatchers.IO) {
+                    var displayName = uri.lastPathSegment?.substringAfterLast("/") ?: "attachment"
+                    var declaredSize = 0L
+                    app.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (cursor.moveToFirst()) {
+                            if (nameIdx >= 0) displayName = cursor.getString(nameIdx) ?: displayName
+                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) declaredSize = cursor.getLong(sizeIdx)
+                        }
+                    }
+                    val mime = app.contentResolver.getType(uri) ?: "application/octet-stream"
+                    val lower = displayName.lowercase(Locale.US)
+                    val isImage = forceImage || mime.startsWith("image/") ||
+                        listOf(".png", ".jpg", ".jpeg", ".webp", ".gif").any { lower.endsWith(it) }
+                    val isPdf = mime == "application/pdf" || lower.endsWith(".pdf")
+                    val textExtensions = listOf(
+                        ".txt", ".md", ".log", ".json", ".xml", ".yaml", ".yml", ".csv", ".ini", ".toml",
+                        ".kt", ".kts", ".java", ".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".html", ".css",
+                        ".rs", ".c", ".cpp", ".h", ".hpp", ".go", ".sh", ".gd", ".gdshader", ".glsl", ".sql",
+                        ".gradle", ".properties", ".cfg", ".conf", ".diff", ".patch"
+                    )
+                    val isText = mime.startsWith("text/") ||
+                        mime in listOf("application/json", "application/xml", "application/javascript") ||
+                        textExtensions.any { lower.endsWith(it) }
+
+                    when {
+                        isImage -> {
+                            val bmp = decodeSampledBitmap(app, uri, maxDim = 1280)
+                                ?: throw IllegalStateException("Could not decode image file.")
+                            PendingChatAttachment(
+                                fileName = displayName,
+                                mimeType = mime.ifBlank { "image/jpeg" },
+                                sizeBytes = declaredSize,
+                                kindLabel = "IMAGE",
+                                bitmap = bmp
+                            )
+                        }
+                        isPdf && (declaredSize in 1..(12L * 1024L * 1024L) || declaredSize <= 0L) -> {
+                            val bytes = app.contentResolver.openInputStream(uri)?.use { stream ->
+                                readBoundedBytes(stream, 12 * 1024 * 1024)
+                            } ?: throw IllegalStateException("Unable to read PDF file.")
+                            if (bytes.size <= 12 * 1024 * 1024) {
+                                PendingChatAttachment(
+                                    fileName = displayName,
+                                    mimeType = "application/pdf",
+                                    sizeBytes = if (declaredSize > 0L) declaredSize else bytes.size.toLong(),
+                                    kindLabel = "PDF",
+                                    inlineBytes = bytes
+                                )
+                            } else {
+                                val dossier = app.contentResolver.openInputStream(uri)?.use {
+                                    ReaBinaryInspector.inspectStream(displayName, declaredSize, it)
+                                } ?: throw IllegalStateException("Unable to inspect PDF file.")
+                                PendingChatAttachment(
+                                    fileName = displayName,
+                                    mimeType = mime,
+                                    sizeBytes = dossier.sizeBytes,
+                                    kindLabel = "PDF (REA)",
+                                    textContent = dossier.formatDossier(),
+                                    truncated = true
+                                )
+                            }
+                        }
+                        isText -> {
+                            val maxChars = 24_000
+                            val rawBytes = app.contentResolver.openInputStream(uri)?.use { stream ->
+                                readBoundedBytes(stream, maxChars * 2 + 1)
+                            } ?: throw IllegalStateException("Unable to read text file.")
+                            val fullText = String(rawBytes, Charsets.UTF_8)
+                            val truncated = fullText.length > maxChars || rawBytes.size > maxChars * 2
+                            val clipped = fullText.take(maxChars)
+                            PendingChatAttachment(
+                                fileName = displayName,
+                                mimeType = mime,
+                                sizeBytes = if (declaredSize > 0L) declaredSize else rawBytes.size.toLong(),
+                                kindLabel = "TEXT/CODE",
+                                textContent = clipped,
+                                truncated = truncated
+                            )
+                        }
+                        else -> {
+                            val dossier = app.contentResolver.openInputStream(uri)?.use { stream ->
+                                ReaBinaryInspector.inspectStream(displayName, declaredSize, stream)
+                            } ?: throw IllegalStateException("Unable to read selected file.")
+                            PendingChatAttachment(
+                                fileName = displayName,
+                                mimeType = mime,
+                                sizeBytes = dossier.sizeBytes,
+                                kindLabel = "BINARY (REA)",
+                                textContent = dossier.formatDossier()
+                            )
+                        }
+                    }
+                }
+                _pendingAttachment.value = loaded
+                _statusBanner.value = "Attached ${loaded.fileName} (${loaded.kindLabel}) — add a message & tap Send"
+            } catch (e: Exception) {
+                Log.e("HydraViewModel", "Failed to attach file", e)
+                val msg = "Could not attach file: ${e.localizedMessage ?: "unknown error"}"
+                _chatError.value = msg
+                _statusBanner.value = msg
+            }
+        }
+    }
+
+    private fun readBoundedBytes(input: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total <= maxBytes) {
+            val toRead = minOf(buf.size, maxBytes + 1 - total)
+            if (toRead <= 0) break
+            val read = input.read(buf, 0, toRead)
+            if (read <= 0) break
+            out.write(buf, 0, read)
+            total += read
+        }
+        return out.toByteArray()
+    }
+
+    private fun decodeSampledBitmap(context: Context, uri: Uri, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, bounds)
+        }
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, opts)
+        }
     }
 
     // Projects
@@ -829,8 +1433,31 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
                 repo.clearTerminal()
                 return@launch
             }
+            if (!terminalLoopBreaker.checkAllowed(trimmed)) {
+                repo.addTerminalLog(
+                    command = trimmed,
+                    output = "LOOP BREAKER: Halted after 3 identical failures. Tap Reset on the banner or try a different command.",
+                    exitCode = 126,
+                    quarantined = _quarantineMode.value
+                )
+                return@launch
+            }
             val result = withContext(Dispatchers.IO) {
                 shellRunner.execute(trimmed, _quarantineMode.value, _telemetry.value)
+            }
+            val breakerState = terminalLoopBreaker.recordOutcome(
+                rawKey = trimmed,
+                succeeded = result.exitCode == 0,
+                detail = result.output.lineSequence().firstOrNull().orEmpty()
+            )
+            _loopBreakerState.value = breakerState
+            if (breakerState.tripped) {
+                repo.createSnapshot(
+                    label = "Loop Breaker Checkpoint",
+                    reason = "Auto-checkpoint after 3 failed runs of '${trimmed.take(32)}'",
+                    bootClean = true
+                )
+                _statusBanner.value = "Loop Breaker tripped after 3 failures — checkpoint saved."
             }
             repo.addTerminalLog(
                 command = trimmed,
@@ -865,6 +1492,40 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.addBrainEntry(bucket, title, content, tag.ifBlank { "manual" })
             _statusBanner.value = "Saved entry to $bucket"
+        }
+    }
+
+    fun importToolRagJsonl(uri: Uri) {
+        if (_isImportingToolRag.value) return
+        viewModelScope.launch {
+            _isImportingToolRag.value = true
+            try {
+                val app = getApplication<Application>()
+                val summary = withContext(Dispatchers.IO) {
+                    app.contentResolver.openInputStream(uri)?.use { stream ->
+                        ToolRagImporter.parseJsonl(stream)
+                    } ?: throw IllegalStateException("Unable to open .jsonl file.")
+                }
+                val existingTitles = brainEntries.value
+                    .filter { it.bucket == "ToolRAG" }
+                    .map { it.title.lowercase() }
+                    .toSet()
+                val fresh = summary.records.filter { it.title.lowercase() !in existingTitles }
+                fresh.forEach { rec ->
+                    repo.addBrainEntry(
+                        bucket = "ToolRAG",
+                        title = rec.title,
+                        content = rec.content,
+                        tag = rec.tag
+                    )
+                }
+                val truncNote = if (summary.truncatedAtCap) " (capped at 1500)" else ""
+                _statusBanner.value = "Imported ${fresh.size} ToolRAG entries (${summary.skippedLines} skipped)$truncNote"
+            } catch (e: Exception) {
+                _statusBanner.value = "ToolRAG import failed: ${e.localizedMessage ?: "invalid JSONL"}"
+            } finally {
+                _isImportingToolRag.value = false
+            }
         }
     }
 

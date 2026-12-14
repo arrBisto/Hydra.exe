@@ -24,6 +24,8 @@ class SandboxShellRunner(context: Context) {
     private val quarantineRoot: File = File(context.filesDir, "hydra_quarantine").apply {
         if (!exists()) mkdirs()
     }
+    private val appContext = context.applicationContext
+    private val udsClient = BrainUdsClient(context)
 
     private fun ensureStarterFiles(root: File) {
         val readme = File(root, "README.txt")
@@ -81,6 +83,10 @@ class SandboxShellRunner(context: Context) {
                   mem               Current RAM & temperature telemetry
                   scan <file>       Run pre-push secret-leak regex check
                   rea <file>        Run read-only REA dossier triage
+                  calc <expr>       Evaluate math safely on-device
+                  uds               Probe NDJSON brain socket (@lilith_brain_uds)
+                  brain-logs        Inspect Brain UDS link state & recent events
+                  seccomp-status    Report nativeLibraryDir & sandbox guard status
                   whoami            Current sandbox identity
                   clear             Clear console buffer
                 """.trimIndent(),
@@ -97,7 +103,7 @@ class SandboxShellRunner(context: Context) {
                 0
             )
             "mem" -> ShellResult(
-                "RAM: ${telemetry.ramDisplay}  Avail: ${String.format(Locale.US, "%.2f GB", telemetry.availRamGb)}  Temp: ${telemetry.tempDisplay}  Cores: ${telemetry.cpuCores}",
+                "RAM: ${telemetry.ramDisplay}  Avail: ${String.format(Locale.US, "%.2f GB", telemetry.availRamGb)}  Temp: ${telemetry.tempDisplay}${if (telemetry.isThermalThrottled) " [THROTTLED]" else ""}  CPU: ${telemetry.clusterDisplay}",
                 0
             )
             "echo" -> ShellResult(args.joinToString(" "), 0)
@@ -172,6 +178,46 @@ class SandboxShellRunner(context: Context) {
                 if (!target.exists() || !target.isFile) return ShellResult("rea: file not found", 1)
                 val dossier = ReaBinaryInspector.inspectFile(target)
                 ShellResult(dossier.formatDossier(), 0)
+            }
+            "calc" -> {
+                val expr = args.joinToString(" ")
+                if (expr.isBlank()) return ShellResult("usage: calc <expression> (e.g. calc sqrt(144)+pi*2)", 1)
+                val result = SafeMathEvaluator.evaluate(expr)
+                result.fold(
+                    onSuccess = { ShellResult("$expr = ${SafeMathEvaluator.formatValue(it)}", 0) },
+                    onFailure = { ShellResult("calc error: ${it.message}", 1) }
+                )
+            }
+            "uds" -> {
+                val status = udsClient.probe()
+                ShellResult(
+                    "Endpoint: ${status.endpoint}\nLink State: ${status.linkState.label}\nReachable: ${status.reachable}\nDetail: ${status.detail}",
+                    if (status.reachable) 0 else 1
+                )
+            }
+            "brain-logs" -> {
+                val logs = udsClient.getLogs()
+                val body = if (logs.isEmpty()) {
+                    "Link State: ${udsClient.linkState.label}\n(No Brain UDS events logged yet — run 'uds' to probe.)"
+                } else {
+                    "Link State: ${udsClient.linkState.label}\n" + logs.takeLast(20).joinToString("\n")
+                }
+                ShellResult(body, 0)
+            }
+            "seccomp-status" -> {
+                val libDir = File(appContext.applicationInfo.nativeLibraryDir)
+                val libs = listOf("liblilith_brain.so", "libproot.so", "libtalloc.so", "libllama.so", "libhydra_bridge.so")
+                val report = buildString {
+                    appendLine("nativeLibraryDir: ${libDir.absolutePath}")
+                    appendLine("extractNativeLibs: ${appContext.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS != 0}")
+                    appendLine("Sandbox Mode: ${if (quarantined) "QUARANTINE (air-gapped)" else "WORKSPACE (app-private)"}")
+                    appendLine("ABI: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
+                    libs.forEach { name ->
+                        val f = File(libDir, name)
+                        appendLine("  $name -> ${if (f.exists()) "PRESENT (${f.length()}B)" else "NOT BUNDLED"}")
+                    }
+                }.trim()
+                ShellResult(report, 0)
             }
             else -> ShellResult(
                 "command '$cmd' is not available inside the sandbox. Type 'help' for built-ins.",
