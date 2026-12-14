@@ -5,6 +5,11 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,17 +20,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -34,18 +36,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderZip
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.OpenWith
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.VerifiedUser
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -60,11 +61,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -82,7 +85,6 @@ import com.example.core.NativeLibStatus
 import com.example.data.db.TerminalLogEntity
 import com.example.ui.KaliArchiveStatus
 import com.example.ui.components.MonoBadge
-import com.example.ui.components.OledCard
 import com.example.ui.components.WorkspaceTopBar
 import com.example.ui.theme.AccentAmber
 import com.example.ui.theme.AccentCyan
@@ -95,7 +97,6 @@ import com.example.ui.theme.OledSurfaceElevated
 import com.example.ui.theme.StatusDanger
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
-import java.util.Locale
 
 @Composable
 fun SandboxTerminalScreen(
@@ -122,6 +123,7 @@ fun SandboxTerminalScreen(
     var selectedTab by remember { mutableIntStateOf(if (quarantineMode) 1 else 0) }
     var cmdField by remember { mutableStateOf(TextFieldValue("")) }
     var historyIndex by remember { mutableIntStateOf(-1) }
+    var showArrowPad by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     val inputFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -142,12 +144,6 @@ fun SandboxTerminalScreen(
         if (selectedTab != 2 && logs.isNotEmpty()) {
             listState.animateScrollToItem(logs.lastIndex)
         }
-    }
-
-    val archivePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) onInspectArchive(uri)
     }
 
     Column(
@@ -258,11 +254,13 @@ fun SandboxTerminalScreen(
                 val updated = text.substring(0, start) + snippet + text.substring(end)
                 val newCursor = (start + snippet.length).coerceIn(0, updated.length)
                 cmdField = TextFieldValue(updated, TextRange(newCursor))
+                inputFocusRequester.requestFocus()
             }
 
             fun moveCursor(delta: Int) {
                 val target = (cmdField.selection.end + delta).coerceIn(0, cmdField.text.length)
                 cmdField = cmdField.copy(selection = TextRange(target))
+                inputFocusRequester.requestFocus()
             }
 
             fun recallHistory(step: Int) {
@@ -275,12 +273,13 @@ fun SandboxTerminalScreen(
                     val item = commandHistory[nextIndex]
                     TextFieldValue(item, TextRange(item.length))
                 }
+                inputFocusRequester.requestFocus()
             }
 
             fun tabComplete() {
                 val candidates = listOf(
-                    "help", "ls", "pwd", "cat", "write", "echo", "mkdir", "rm",
-                    "mem", "uname", "date", "whoami", "scan", "env", "clear",
+                    "help", "ls", "pwd", "cat", "touch", "write", "echo", "mkdir",
+                    "mem", "uname", "date", "whoami", "scan", "rea", "inspect", "clear",
                     "README.txt"
                 )
                 val text = cmdField.text
@@ -304,133 +303,244 @@ fun SandboxTerminalScreen(
                 }
             }
 
-            SelectionContainer(
+            // Terminal output area with floating collapsible D-pad toggle on the left just above halfway
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .background(Color(0xFF030504))
             ) {
-                LazyColumn(
-                    state = listState,
+                SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (filteredLogs.isEmpty()) {
+                            item {
+                                Text(
+                                    text = if (selectedTab == 1) {
+                                        "Quarantine sandbox ready (network & vault secrets disabled). Type 'help' to list built-ins."
+                                    } else {
+                                        "Workspace sandbox ready. Type 'help' to list built-ins."
+                                    },
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 11.sp,
+                                    color = TextSecondary
+                                )
+                            }
+                        }
+                        items(filteredLogs, key = { it.id }) { entry ->
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(
+                                    modifier = Modifier.clickable {
+                                        cmdField = TextFieldValue(entry.command, TextRange(entry.command.length))
+                                        historyIndex = -1
+                                        inputFocusRequester.requestFocus()
+                                        keyboardController?.show()
+                                    },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (entry.quarantined) "quarantine$ " else "hydra$ ",
+                                        fontFamily = JetBrainsMono,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        color = if (entry.quarantined) AccentAmber else AccentEmerald
+                                    )
+                                    Text(
+                                        text = entry.command,
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 12.sp,
+                                        color = TextPrimary
+                                    )
+                                    if (entry.exitCode != 0) {
+                                        MonoBadge("EXIT ${entry.exitCode}", StatusDanger)
+                                    }
+                                }
+                                if (entry.output.isNotBlank()) {
+                                    Text(
+                                        text = entry.output,
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp,
+                                        color = if (entry.exitCode == 0) TextSecondary else StatusDanger.copy(alpha = 0.9f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Floating Left-Side Arrow Pad Toggle (just above halfway)
+                Row(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0xFF030504)),
-                    contentPadding = PaddingValues(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .align(BiasAlignment(horizontalBias = -1f, verticalBias = -0.25f))
+                        .padding(start = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (filteredLogs.isEmpty()) {
-                        item {
-                            Text(
-                                text = if (selectedTab == 1) {
-                                    "Quarantine sandbox ready (network & vault secrets disabled). Type 'help' to list built-ins."
-                                } else {
-                                    "Workspace sandbox ready. Type 'help' to list built-ins."
-                                },
-                                fontFamily = JetBrainsMono,
-                                fontSize = 11.sp,
-                                color = TextSecondary
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (showArrowPad) accent.copy(alpha = 0.24f) else OledSurfaceElevated.copy(alpha = 0.88f)
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (showArrowPad) accent else accent.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .clickable { showArrowPad = !showArrowPad }
+                            .testTag("terminal_arrow_pad_toggle"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (showArrowPad) Icons.Rounded.Close else Icons.Rounded.OpenWith,
+                            contentDescription = if (showArrowPad) "Close arrow pad" else "Open arrow pad",
+                            tint = accent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = showArrowPad,
+                        enter = fadeIn() + expandHorizontally(),
+                        exit = fadeOut() + shrinkHorizontally()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(OledSurfaceElevated.copy(alpha = 0.94f))
+                                .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                                .padding(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ArrowPadButton(
+                                icon = Icons.Rounded.KeyboardArrowUp,
+                                contentDescription = "Previous command",
+                                accent = accent,
+                                tag = "terminal_arrow_up",
+                                onClick = { recallHistory(1) }
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                ArrowPadButton(
+                                    icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                                    contentDescription = "Cursor left",
+                                    accent = accent,
+                                    tag = "terminal_arrow_left",
+                                    onClick = { moveCursor(-1) }
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(OledBlack)
+                                        .border(1.dp, OledBorder, RoundedCornerShape(8.dp))
+                                        .clickable { showArrowPad = false }
+                                        .testTag("terminal_arrow_center_close"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "OK",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextSecondary
+                                    )
+                                }
+                                ArrowPadButton(
+                                    icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = "Cursor right",
+                                    accent = accent,
+                                    tag = "terminal_arrow_right",
+                                    onClick = { moveCursor(1) }
+                                )
+                            }
+                            ArrowPadButton(
+                                icon = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "Next command",
+                                accent = accent,
+                                tag = "terminal_arrow_down",
+                                onClick = { recallHistory(-1) }
                             )
                         }
                     }
-                    items(filteredLogs, key = { it.id }) { entry ->
-                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Row(
-                                modifier = Modifier.clickable {
-                                    cmdField = TextFieldValue(entry.command, TextRange(entry.command.length))
-                                    historyIndex = -1
-                                    inputFocusRequester.requestFocus()
-                                    keyboardController?.show()
-                                },
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = if (entry.quarantined) "quarantine$ " else "hydra$ ",
-                                    fontFamily = JetBrainsMono,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp,
-                                    color = if (entry.quarantined) AccentAmber else AccentEmerald
-                                )
-                                Text(
-                                    text = entry.command,
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = 12.sp,
-                                    color = TextPrimary
-                                )
-                                if (entry.exitCode != 0) {
-                                    MonoBadge("EXIT ${entry.exitCode}", StatusDanger)
-                                }
-                            }
-                            if (entry.output.isNotBlank()) {
-                                Text(
-                                    text = entry.output,
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = 11.sp,
-                                    lineHeight = 16.sp,
-                                    color = if (entry.exitCode == 0) TextSecondary else StatusDanger.copy(alpha = 0.9f)
-                                )
-                            }
-                        }
-                    }
                 }
             }
 
-            // Quick runnable command chips
+            // Text shortcut chips above the input box (matching ChatVoiceScreen style)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(OledBlack)
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf("help", "ls", "pwd", "mem", "uname", "date", "cat README.txt", "scan README.txt", "clear").forEach { quick ->
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(OledSurface)
-                            .border(1.dp, accent.copy(alpha = 0.42f), RoundedCornerShape(8.dp))
-                            .clickable {
-                                historyIndex = -1
-                                onExecuteCommand(quick)
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        Text(quick, fontFamily = JetBrainsMono, fontSize = 10.sp, fontWeight = FontWeight.Medium, color = accent)
-                    }
-                }
-            }
-
-            // Termux-style Extra Keys / QoL Shortcut Bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(OledSurfaceElevated)
-                    .border(1.dp, OledBorder)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TerminalKeyChip("TAB", accent, highlight = true) { tabComplete() }
-                TerminalKeyChip("↑", TextPrimary) { recallHistory(1) }
-                TerminalKeyChip("↓", TextPrimary) { recallHistory(-1) }
-                TerminalKeyChip("←", TextPrimary) { moveCursor(-1) }
-                TerminalKeyChip("→", TextPrimary) { moveCursor(1) }
-                TerminalKeyChip("HOME", TextSecondary) { cmdField = cmdField.copy(selection = TextRange(0)) }
-                TerminalKeyChip("END", TextSecondary) { cmdField = cmdField.copy(selection = TextRange(cmdField.text.length)) }
-                TerminalKeyChip("^C", StatusDanger) {
+                TerminalShortcutChip("ls", accent) {
+                    historyIndex = -1
+                    onExecuteCommand("ls")
+                }
+                TerminalShortcutChip("help", accent) {
+                    historyIndex = -1
+                    onExecuteCommand("help")
+                }
+                TerminalShortcutChip("Ctrl+C", StatusDanger) {
                     cmdField = TextFieldValue("")
                     historyIndex = -1
                 }
-                TerminalKeyChip("^L", AccentCyan) { onExecuteCommand("clear") }
-                TerminalKeyChip("PASTE", AccentCyan) {
+                TerminalShortcutChip("TAB", accent) { tabComplete() }
+                TerminalShortcutChip("pwd", accent) {
+                    historyIndex = -1
+                    onExecuteCommand("pwd")
+                }
+                TerminalShortcutChip("mem", accent) {
+                    historyIndex = -1
+                    onExecuteCommand("mem")
+                }
+                TerminalShortcutChip("uname", accent) {
+                    historyIndex = -1
+                    onExecuteCommand("uname")
+                }
+                TerminalShortcutChip("Ctrl+L", AccentCyan) {
+                    historyIndex = -1
+                    onExecuteCommand("clear")
+                }
+                TerminalShortcutChip("PASTE", AccentCyan) {
                     val clip = clipboard.getText()?.text.orEmpty()
                     if (clip.isNotEmpty()) insertAtCursor(clip)
                 }
-                listOf("/", "-", "--", "~", "|", "&&", ">", ">>", ".", "*", "_", "\"", "'", "$").forEach { sym ->
-                    TerminalKeyChip(sym, accent) { insertAtCursor(sym) }
+                listOf("cat ", "rea ", "scan ", "echo ", "touch ", "mkdir ").forEach { prefix ->
+                    TerminalShortcutChip(prefix.trim(), accent) { insertAtCursor(prefix) }
+                }
+                TerminalShortcutChip("HOME", TextSecondary) {
+                    cmdField = cmdField.copy(selection = TextRange(0))
+                    inputFocusRequester.requestFocus()
+                }
+                TerminalShortcutChip("END", TextSecondary) {
+                    cmdField = cmdField.copy(selection = TextRange(cmdField.text.length))
+                    inputFocusRequester.requestFocus()
+                }
+                listOf("/", "-", "--", "~", "|", "&&", ">", ">>").forEach { sym ->
+                    TerminalShortcutChip(sym, TextSecondary) { insertAtCursor(sym) }
+                }
+                TerminalShortcutChip("clear", StatusDanger) {
+                    historyIndex = -1
+                    onExecuteCommand("clear")
                 }
             }
 
+            // Standard Input Dock with normal Android keyboard
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -440,27 +550,6 @@ fun SandboxTerminalScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(OledSurfaceElevated)
-                        .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
-                        .clickable {
-                            inputFocusRequester.requestFocus()
-                            keyboardController?.show()
-                        }
-                        .testTag("terminal_show_keyboard_button"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Keyboard,
-                        contentDescription = "Show keyboard",
-                        tint = accent,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
                 OutlinedTextField(
                     value = cmdField,
                     onValueChange = {
@@ -468,12 +557,17 @@ fun SandboxTerminalScreen(
                         historyIndex = -1
                     },
                     placeholder = {
-                        Text("Type command (help, ls, mem)...", fontFamily = JetBrainsMono, fontSize = 11.sp, color = TextSecondary)
+                        Text(
+                            "Type command (help, ls, rea <file>)...",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 11.sp,
+                            color = TextSecondary
+                        )
                     },
                     singleLine = true,
                     textStyle = TextStyle(fontFamily = JetBrainsMono, fontSize = 12.sp, color = TextPrimary),
                     keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Ascii,
+                        keyboardType = KeyboardType.Text,
                         autoCorrectEnabled = false,
                         imeAction = ImeAction.Send
                     ),
@@ -503,7 +597,12 @@ fun SandboxTerminalScreen(
                         .testTag("terminal_run_button"),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Execute command", tint = OledBlack, modifier = Modifier.size(19.dp))
+                    Icon(
+                        Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = "Execute command",
+                        tint = OledBlack,
+                        modifier = Modifier.size(19.dp)
+                    )
                 }
             }
         }
@@ -511,44 +610,53 @@ fun SandboxTerminalScreen(
 }
 
 @Composable
-private fun TerminalKeyChip(
+private fun TerminalShortcutChip(
     label: String,
-    textColor: Color,
-    highlight: Boolean = false,
+    accent: Color,
     onClick: () -> Unit
 ) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(7.dp))
-            .background(if (highlight) textColor.copy(alpha = 0.16f) else OledBlack)
-            .border(
-                width = 1.dp,
-                color = if (highlight) textColor.copy(alpha = 0.65f) else OledBorder,
-                shape = RoundedCornerShape(7.dp)
-            )
+            .clip(RoundedCornerShape(8.dp))
+            .background(OledSurface)
+            .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 7.dp)
-            .testTag("terminal_key_${label.lowercase()}"),
-        contentAlignment = Alignment.Center
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .testTag("terminal_shortcut_${label.lowercase().replace("+", "_")}")
     ) {
         Text(
             text = label,
             fontFamily = JetBrainsMono,
-            fontWeight = FontWeight.Bold,
             fontSize = 11.sp,
-            color = textColor
+            color = accent
         )
     }
 }
 
 @Composable
-private fun StatusRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+private fun ArrowPadButton(
+    icon: ImageVector,
+    contentDescription: String,
+    accent: Color,
+    tag: String,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .size(48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(OledBlack)
+            .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .testTag(tag),
+        contentAlignment = Alignment.Center
     ) {
-        Text(label, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-        Text(value, fontFamily = JetBrainsMono, fontSize = 10.sp, color = TextPrimary)
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = TextPrimary,
+            modifier = Modifier.size(22.dp)
+        )
     }
 }
