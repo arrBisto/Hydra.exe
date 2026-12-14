@@ -58,6 +58,7 @@ interface AiRepository {
         activeBotName: String,
         slashCommand: String? = null,
         gotchaCount: Int = 0,
+        activeSkillPlaybooks: List<String> = emptyList(),
         onPartialText: (String) -> Unit
     ): AiResponse
 }
@@ -139,6 +140,7 @@ class FirebaseAiRepository : AiRepository {
         activeBotName: String,
         slashCommand: String?,
         gotchaCount: Int,
+        activeSkillPlaybooks: List<String>,
         onPartialText: (String) -> Unit
     ): AiResponse {
         val chatHistory = history.takeLast(12).map { (role, text) ->
@@ -148,7 +150,13 @@ class FirebaseAiRepository : AiRepository {
         val enrichedPrompt = buildString {
             append("[Active bot: $activeBotName | Pinned Gotchas: $gotchaCount")
             if (!slashCommand.isNullOrBlank()) append(" | Command: $slashCommand")
+            if (activeSkillPlaybooks.isNotEmpty()) append(" | Active Playbooks: ${activeSkillPlaybooks.size}")
             append("]\n")
+            if (activeSkillPlaybooks.isNotEmpty()) {
+                append("[Active Skill Playbooks]\n")
+                activeSkillPlaybooks.forEach { append("- $it\n") }
+                append("\n")
+            }
             append(prompt.trim())
         }
 
@@ -179,6 +187,9 @@ class FirebaseAiRepository : AiRepository {
             appendLine("Model: $usedModelLabel${if (usedFailover) " (automatic failover)" else ""}")
             appendLine("Bot Route: $activeBotName")
             appendLine("Gotchas Checked: $gotchaCount rule(s)")
+            if (activeSkillPlaybooks.isNotEmpty()) {
+                appendLine("Skill Playbooks Applied: ${activeSkillPlaybooks.size}")
+            }
         }.trim()
 
         val estimatedTokens = ((enrichedPrompt.length + fullText.length) / 4).coerceAtLeast(8)

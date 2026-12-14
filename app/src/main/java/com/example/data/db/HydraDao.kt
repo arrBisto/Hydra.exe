@@ -61,6 +61,9 @@ interface HydraDao {
     @Query("SELECT * FROM skills ORDER BY category ASC, name ASC")
     fun observeSkills(): Flow<List<SkillEntity>>
 
+    @Query("SELECT name FROM skills")
+    suspend fun getAllSkillNamesOnce(): List<String>
+
     @Insert
     suspend fun insertSkills(skills: List<SkillEntity>)
 

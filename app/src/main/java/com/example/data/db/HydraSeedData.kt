@@ -1,5 +1,7 @@
 package com.example.data.db
 
+import com.example.core.SkillPlaybooks
+
 object HydraSeedData {
     suspend fun seedIfEmpty(dao: HydraDao) {
         if (dao.countProjects() == 0) {
@@ -206,75 +208,77 @@ void fragment() {
             )
         }
 
-        if (dao.countSkills() == 0) {
-            dao.insertSkills(
-                listOf(
-                    SkillEntity(
-                        name = "AST Symbol Indexer",
-                        category = "System & Web",
-                        runtime = "LuaJIT Tier-1",
-                        description = "Extracts functions, classes, and structs for instant jump-to-symbol inside Projects.",
-                        ramFootprint = "0.5 MB",
-                        isEnabled = true
-                    ),
-                    SkillEntity(
-                        name = "Pre-Push Secret Guard",
-                        category = "Crypto & Signing",
-                        runtime = "LuaJIT Tier-1",
-                        description = "Regex scanner checking diffs for API keys, tokens, and private key blocks.",
-                        ramFootprint = "0.2 MB",
-                        isEnabled = true
-                    ),
-                    SkillEntity(
-                        name = "Keystore Handle Resolver",
-                        category = "Crypto & Signing",
-                        runtime = "LuaJIT Tier-1",
-                        description = "Maps {{SECRET:*}} placeholders to Android Keystore-encrypted vault entries.",
-                        ramFootprint = "0.4 MB",
-                        isEnabled = true
-                    ),
-                    SkillEntity(
-                        name = "ELF / APK Header Reader",
-                        category = "Analysis",
-                        runtime = "Sandbox Script",
-                        description = "Read-only metadata inspection of architectures, sections, and manifest entries.",
-                        ramFootprint = "12 MB",
-                        isEnabled = true
-                    ),
-                    SkillEntity(
-                        name = "YARA Rule Validator",
-                        category = "Analysis",
-                        runtime = "Sandbox Script",
-                        description = "Validates defensive malware-triage YARA rule syntax against sample buffers.",
-                        ramFootprint = "8 MB",
-                        isEnabled = false
-                    ),
-                    SkillEntity(
-                        name = "Godot 4 Scene Helper",
-                        category = "Game Dev",
-                        runtime = "LuaJIT Tier-1",
-                        description = "Scaffolds GDScript controllers, signals, and OLED-tuned GLSL spatial shaders.",
-                        ramFootprint = "0.6 MB",
-                        isEnabled = true
-                    ),
-                    SkillEntity(
-                        name = "Asset Catalog Indexer",
-                        category = "Game Dev",
-                        runtime = "Sandbox Script",
-                        description = "Tags sprites, meshes, audio clips, and shader presets for quick workspace recall.",
-                        ramFootprint = "6 MB",
-                        isEnabled = true
-                    ),
-                    SkillEntity(
-                        name = "DOM Set-of-Mark Injector",
-                        category = "System & Web",
-                        runtime = "LuaJIT Tier-1",
-                        description = "Numbers interactive controls inside the Web Agent for structured inspection and RAG capture.",
-                        ramFootprint = "0.3 MB",
-                        isEnabled = true
-                    )
-                )
+        val existingSkillNames = dao.getAllSkillNamesOnce().toSet()
+        val defaultSkills = listOf(
+            SkillEntity(
+                name = "AST Symbol Indexer",
+                category = "System & Web",
+                runtime = "LuaJIT Tier-1",
+                description = "Extracts functions, classes, and structs for instant jump-to-symbol inside Projects.",
+                ramFootprint = "0.5 MB",
+                isEnabled = true
+            ),
+            SkillEntity(
+                name = "Pre-Push Secret Guard",
+                category = "Crypto & Signing",
+                runtime = "LuaJIT Tier-1",
+                description = "Regex scanner checking diffs for API keys, tokens, and private key blocks.",
+                ramFootprint = "0.2 MB",
+                isEnabled = true
+            ),
+            SkillEntity(
+                name = "Keystore Handle Resolver",
+                category = "Crypto & Signing",
+                runtime = "LuaJIT Tier-1",
+                description = "Maps {{SECRET:*}} placeholders to Android Keystore-encrypted vault entries.",
+                ramFootprint = "0.4 MB",
+                isEnabled = true
+            ),
+            SkillEntity(
+                name = "ELF / APK Header Reader",
+                category = "Analysis",
+                runtime = "Sandbox Script",
+                description = "Read-only metadata inspection of architectures, sections, and manifest entries.",
+                ramFootprint = "12 MB",
+                isEnabled = true
+            ),
+            SkillEntity(
+                name = "YARA Rule Validator",
+                category = "Analysis",
+                runtime = "Sandbox Script",
+                description = "Validates defensive malware-triage YARA rule syntax against sample buffers.",
+                ramFootprint = "8 MB",
+                isEnabled = false
+            ),
+            SkillEntity(
+                name = "Godot 4 Scene Helper",
+                category = "Game Dev",
+                runtime = "LuaJIT Tier-1",
+                description = "Scaffolds GDScript controllers, signals, and OLED-tuned GLSL spatial shaders.",
+                ramFootprint = "0.6 MB",
+                isEnabled = true
+            ),
+            SkillEntity(
+                name = "Asset Catalog Indexer",
+                category = "Game Dev",
+                runtime = "Sandbox Script",
+                description = "Tags sprites, meshes, audio clips, and shader presets for quick workspace recall.",
+                ramFootprint = "6 MB",
+                isEnabled = true
+            ),
+            SkillEntity(
+                name = "DOM Set-of-Mark Injector",
+                category = "System & Web",
+                runtime = "LuaJIT Tier-1",
+                description = "Numbers interactive controls inside the Web Agent for structured inspection and RAG capture.",
+                ramFootprint = "0.3 MB",
+                isEnabled = true
             )
+        ) + SkillPlaybooks.entries.map { it.toSkillEntity() }
+
+        val missingSkills = defaultSkills.filter { it.name !in existingSkillNames }
+        if (missingSkills.isNotEmpty()) {
+            dao.insertSkills(missingSkills)
         }
 
         if (dao.countAssets() == 0) {

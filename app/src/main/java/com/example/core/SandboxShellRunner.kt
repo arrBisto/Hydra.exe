@@ -80,6 +80,7 @@ class SandboxShellRunner(context: Context) {
                   uname             Device ABI and kernel info
                   mem               Current RAM & temperature telemetry
                   scan <file>       Run pre-push secret-leak regex check
+                  rea <file>        Run read-only REA dossier triage
                   whoami            Current sandbox identity
                   clear             Clear console buffer
                 """.trimIndent(),
@@ -163,6 +164,14 @@ class SandboxShellRunner(context: Context) {
                         2
                     )
                 }
+            }
+            "rea", "inspect" -> {
+                val rel = args.firstOrNull() ?: return ShellResult("usage: rea <file>", 1)
+                val target = resolveSafePath(root, rel)
+                    ?: return ShellResult("error: path escapes sandbox boundary", 1)
+                if (!target.exists() || !target.isFile) return ShellResult("rea: file not found", 1)
+                val dossier = ReaBinaryInspector.inspectFile(target)
+                ShellResult(dossier.formatDossier(), 0)
             }
             else -> ShellResult(
                 "command '$cmd' is not available inside the sandbox. Type 'help' for built-ins.",

@@ -32,10 +32,13 @@ import com.example.core.KaliWizardPhase
 import com.example.core.KaliWizardState
 import com.example.core.LocalModelScanner
 import com.example.core.NativeLibStatus
+import com.example.core.ReaBinaryInspector
+import com.example.core.ReaDossier
 import com.example.core.SandboxShellRunner
 import com.example.core.ScannedModel
 import com.example.core.SecretFinding
 import com.example.core.SecretLeakScanner
+import com.example.core.SkillPlaybooks
 import com.example.core.VoiceController
 import com.example.data.HydraRepository
 import com.example.data.db.AssetItemEntity
@@ -173,6 +176,12 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
     )
     val kaliWizardState: StateFlow<KaliWizardState> = _kaliWizardState.asStateFlow()
     private var kaliWizardJob: Job? = null
+
+    private val _reaDossier = MutableStateFlow<ReaDossier?>(null)
+    val reaDossier: StateFlow<ReaDossier?> = _reaDossier.asStateFlow()
+
+    private val _isInspectingRea = MutableStateFlow(false)
+    val isInspectingRea: StateFlow<Boolean> = _isInspectingRea.asStateFlow()
 
     private val _scannedModels = MutableStateFlow(modelScanner.loadSavedModels())
     val scannedModels: StateFlow<List<ScannedModel>> = _scannedModels.asStateFlow()
@@ -394,13 +403,20 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
             )
             try {
                 val gotchaCount = brainEntries.value.count { it.bucket == "Gotchas" }
-                _taskStage.value = "2/3 Streaming Gemini via Firebase AI Logic"
+                val enabledSkillNames = skills.value.filter { it.isEnabled }.map { it.name }.toSet()
+                val activePlaybooks = SkillPlaybooks.guidanceForEnabledSkills(enabledSkillNames)
+                _taskStage.value = if (activePlaybooks.isNotEmpty()) {
+                    "2/3 Streaming Gemini (${activePlaybooks.size} playbook(s) active)"
+                } else {
+                    "2/3 Streaming Gemini via Firebase AI Logic"
+                }
                 val reply = aiRepo.generateReplyStream(
                     prompt = text,
                     history = priorHistory,
                     activeBotName = activeBot.name,
                     slashCommand = slash,
                     gotchaCount = gotchaCount,
+                    activeSkillPlaybooks = activePlaybooks,
                     onPartialText = { partial ->
                         _streamingReply.value = partial
                     }
@@ -610,9 +626,67 @@ class HydraViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.deleteBot(id) }
     }
 
-    // Skills
+    // Skills & REA Evidence Triage
     fun toggleSkill(skill: SkillEntity) {
         viewModelScope.launch { repo.toggleSkill(skill) }
+    }
+
+    fun inspectFileWithRea(uri: Uri) {
+        if (_isInspectingRea.value) return
+        viewModelScope.launch {
+            _isInspectingRea.value = true
+            try {
+                val app = getApplication<Application>()
+                val dossier = withContext(Dispatchers.IO) {
+                    var displayName = uri.lastPathSegment?.substringAfterLast("/") ?: "target_file"
+                    var declaredSize = 0L
+                    app.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (cursor.moveToFirst()) {
+                            if (nameIdx >= 0) displayName = cursor.getString(nameIdx) ?: displayName
+                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) declaredSize = cursor.getLong(sizeIdx)
+                        }
+                    }
+                    app.contentResolver.openInputStream(uri)?.use { stream ->
+                        ReaBinaryInspector.inspectStream(displayName, declaredSize, stream)
+                    } ?: throw IllegalStateException("Unable to open selected file stream.")
+                }
+                _reaDossier.value = dossier
+                _statusBanner.value = "REA dossier ready for ${dossier.fileName}"
+            } catch (e: Exception) {
+                _statusBanner.value = "REA inspect failed: ${e.localizedMessage ?: "unknown error"}"
+            } finally {
+                _isInspectingRea.value = false
+            }
+        }
+    }
+
+    fun dismissReaDossier() {
+        _reaDossier.value = null
+    }
+
+    fun sendReaDossierToChat(dossier: ReaDossier) {
+        _reaDossier.value = null
+        val prompt = buildString {
+            appendLine("Review this static REA evidence dossier for an authorized engineering/clean-room triage.")
+            appendLine("Separate confirmed observed facts from hypotheses, suggest next safe checks, and clearly note limitations:")
+            appendLine()
+            append(dossier.formatDossier())
+        }
+        sendChatPrompt(prompt, launchChatIfHome = true)
+    }
+
+    fun saveReaDossierToBrain(dossier: ReaDossier) {
+        viewModelScope.launch {
+            repo.addBrainEntry(
+                bucket = "LongTerm",
+                title = "REA Dossier: ${dossier.fileName}",
+                content = dossier.formatDossier(),
+                tag = "rea_dossier"
+            )
+            _statusBanner.value = "Saved REA dossier for ${dossier.fileName} to Brain."
+        }
     }
 
     // Terminal

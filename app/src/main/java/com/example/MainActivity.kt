@@ -101,6 +101,8 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
     val scannedModels by vm.scannedModels.collectAsStateWithLifecycle()
     val isScanningModels by vm.isScanningModels.collectAsStateWithLifecycle()
     val nativeLibChecks by vm.nativeLibChecks.collectAsStateWithLifecycle()
+    val reaDossier by vm.reaDossier.collectAsStateWithLifecycle()
+    val isInspectingRea by vm.isInspectingRea.collectAsStateWithLifecycle()
     val wizardStep by vm.wizardStep.collectAsStateWithLifecycle()
     val wizardLogs by vm.wizardLogs.collectAsStateWithLifecycle()
     val wizardRunning by vm.wizardRunning.collectAsStateWithLifecycle()
@@ -254,8 +256,14 @@ private fun HydraAppRoot(vm: HydraViewModel = viewModel()) {
 
                     HydraWorkspace.SKILLS -> SkillsPluginsScreen(
                         skills = skills,
+                        reaDossier = reaDossier,
+                        isInspectingRea = isInspectingRea,
                         onHomeClick = vm::returnHome,
-                        onToggleSkill = vm::toggleSkill
+                        onToggleSkill = vm::toggleSkill,
+                        onInspectFileWithRea = vm::inspectFileWithRea,
+                        onDismissReaDossier = vm::dismissReaDossier,
+                        onAnalyzeDossierInChat = vm::sendReaDossierToChat,
+                        onSaveDossierToBrain = vm::saveReaDossierToBrain
                     )
 
                     HydraWorkspace.ASSETS -> AssetLibraryScreen(
